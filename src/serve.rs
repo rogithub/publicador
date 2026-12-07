@@ -111,7 +111,7 @@ pub async fn site_file(
     headers: HeaderMap,
 ) -> AppResult<Response> {
     if method != Method::GET && method != Method::HEAD {
-        return Err(AppError::MethodNotAllowed);
+        return Err(AppError::MethodNotAllowed { allow: "GET, HEAD" });
     }
     let ResolvedSite(site) = site?;
     let target = target(uri.path()).ok_or(AppError::NotFound)?;

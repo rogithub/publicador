@@ -58,6 +58,7 @@ implementaciones reales.
 | `uuid` (`v7`) + feature `uuid` de sqlx | versiones de objeto y, después, ids del buzón (ordenables por tiempo, tipo nativo en Postgres) |
 | `percent-encoding` | decodificar la ruta antes de validarla (ya viene con `url`) |
 | `reqwest` (rustls), etapas 4-5 | Turnstile y ntfy (es el mismo que usa `object_store`) |
+| `multer`, etapa 4 | `multipart/form-data` del buzón. Es el que usa axum por dentro; se usa directo porque su `Field` es `'static` y pasa en streaming a `Store::put` |
 
 Lo que **no** agrego, porque es poco código y propio: limitador de velocidad
 (sin `governor`), tabla de tipos por extensión (sin `mime_guess`) y detección de
@@ -69,7 +70,7 @@ usan.
 | Módulo | Responsabilidad |
 |---|---|
 | `main.rs` | logs JSON, config, pool, migraciones, `S3Store`, tareas de fondo, `serve` y apagado (como `urlshortener`) |
-| `lib.rs` | `AppState { pool, store: Arc<dyn Store>, config, limiter }` y `app(state) -> Router` |
+| `lib.rs` | `AppState { pool, store, config, limiter, uploads, mailbox_limiter, mailbox_slots, verifier }` y `app(state) -> Router` |
 | `config.rs` | `Config::from_lookup`, falla al arrancar. Sin `Debug` (o con `Debug` que oculta) |
 | `secret.rs` | `Secret`: llaves, contraseña de MinIO y `DATABASE_URL`; su `Debug` imprime `***` y no tiene `Display` |
 | `site.rs` | `Site` (la llave es un `Secret`), `parse_sites`, `Sites` (host → `Arc<Site>`) |
@@ -85,12 +86,16 @@ usan.
 | `serve.rs` | GET/HEAD públicos: `index.html`, condicionales, `Range` y encabezados |
 | `range.rs` | parseo puro de `Range` |
 | `api.rs` | handlers delgados de `/_api/archivos` y `/_api/uso` |
-| `ratelimit.rs` | ventana fija en memoria por llave (en la etapa 4, también por IP e hilo) |
+| `ratelimit.rs` | ventana fija en memoria por llave, con poda por minuto y techo de llaves |
+| `ip.rs` | la IP real (`CF-Connecting-IP` o el socket) y su llave para los límites (IPv6 por `/64`) |
+| `objects.rs` | `delete_later`: borrar objetos sin fila, con la espera de `OLD_OBJECT_GRACE_SECS` |
+| `mailbox/{mod,config,db,magic,submit,read}.rs` | buzón: hilo y validación de texto; config por buzón; Postgres; bytes mágicos; envío público; lectura con llave |
+| `turnstile.rs` | trait `Verifier` con `CloudflareVerifier` y `FakeVerifier` |
 | `sweep.rs` | limpieza de objetos huérfanos |
 | `error.rs` | `AppError` → `{"error"}` con status, en un solo lugar |
 
-Etapas 4-5: `buzon/` (envío, lectura, multipart, bytes mágicos), `turnstile.rs`,
-`notify.rs` (trait `Notifier`: ntfy y uno falso) y la retención de hilos.
+Etapa 5: `notify.rs` (trait `Notifier`: ntfy y uno falso) y la retención de
+hilos.
 
 **Sin trait de reloj**: las funciones que dependen del tiempo reciben `now` como
 parámetro, como `Client::resolve_expiry` en `urlshortener/src/client.rs`.
@@ -142,11 +147,29 @@ El listado y el borrado por prefijo usan `path >= $p AND path < $p_sig` sobre la
 PK. `$p_sig` es el prefijo con su `/` final cambiado por `0`, el byte siguiente.
 Así es barato para que la suite pregunte qué texturas `t/` ya existen.
 
-Etapa 4 (esbozo): `messages(id UUID PK v7, site, mailbox, thread, name, text,
-data JSONB, read BOOL, created_at)` con índices `(site, mailbox, id)` y
-`(site, mailbox, thread, id)`; `photos(id UUID PK, message_id FK ON DELETE
-CASCADE, object_key, content_type, size_bytes)`. La retención se calcula con
-`max(created_at)` por hilo.
+```sql
+-- 0002_buzon.sql (resumen; el archivo tiene los comentarios)
+CREATE TABLE mailbox_usage (          -- una fila por buzón configurado; se crea al arrancar
+  site, mailbox,                      -- PK (site, mailbox)
+  used_bytes    BIGINT,               -- SUM(messages.size_bytes) + SUM(photos.size_bytes)
+  message_count BIGINT);
+CREATE TABLE messages (
+  id UUID PRIMARY KEY,                -- v7, asignado con mailbox_usage bloqueada
+  site, mailbox,                      -- FK a mailbox_usage
+  thread TEXT COLLATE "C", name TEXT, text TEXT, data JSONB,
+  size_bytes BIGINT,                  -- texto y nombre guardados + datos como llegaron
+  read BOOLEAN, created_at TIMESTAMPTZ);
+-- índices (site, mailbox, id) y (site, mailbox, thread, id)
+CREATE TABLE photos (
+  id UUID PRIMARY KEY,                -- v7; también el último segmento de la clave
+  message_id UUID REFERENCES messages ON DELETE CASCADE,
+  position SMALLINT,                  -- UNIQUE (message_id, position)
+  object_key TEXT UNIQUE,             -- _buzon/<sitio>/<buzon>/<hilo>/<id>
+  content_type TEXT, size_bytes BIGINT);
+```
+
+La retención (etapa 5) se calcula con `max(created_at)` por hilo. La IP del
+remitente no se guarda.
 
 ## 5. Cuotas exactas y subidas atómicas
 
@@ -279,8 +302,11 @@ directo al cuerpo de la respuesta.
   - **Llaves malas por IP** (`CF-Connecting-IP`, o la del socket):
     `AUTH_FAILURES_PER_MIN` (30) y luego 429 con `Retry-After`. Se revisa
     **antes** de comparar, así que una IP bloqueada no gasta sha256 ni llena el
-    log; un acierto no cuenta. Es el mismo `RateLimiter` (ventana fija de 60 s),
-    que tira las ventanas vencidas pasadas 4096 llaves.
+    log; un acierto no cuenta. Es el mismo `RateLimiter` (ventana fija de 60 s).
+    Desde la etapa 4, revisar no guarda nada, las ventanas vencidas se tiran
+    una vez por minuto y hay un techo de 100 000 llaves: lleno, una llave nueva
+    no pasa `check` (429) y `record` no la cuenta. Una IPv6 cuenta por su
+    `/64`.
   - Las subidas por minuto cuentan cada `PUT` autenticado con ruta válida, salga
     bien o mal.
   - En la API una ruta inválida es **400** (en el lado público, 404). Un `PUT` a
@@ -302,6 +328,58 @@ directo al cuerpo de la respuesta.
   - Limpieza: una clave sin `@<uuidv7>` legible no se borra (se avisa en el
     log). Solo se barren los sitios configurados.
 - 429 con `Retry-After`. Solo el `PUT` cuenta para las subidas por minuto.
+
+## 8b. Buzón (etapa 4)
+
+Plan aprobado el 7 dic 2026, con los agregados de la revisión (tope de
+mensajes por buzón, cuota que cuenta también el texto, `Origin`, memoria del
+`RateLimiter` y advertencias en el README).
+
+- **Envío** (`submit.rs`), en este orden: sitio por host (404), buzón del sitio
+  (404), `Origin` (403 si viene y no es un host del sitio), hilo (400), límites
+  por IP y por hilo (429, cuentan al entrar), `Content-Length` > 25 MB + 64 KB
+  (413), `multipart/form-data` (400), lugar en el buzón (507). Solo después se
+  lee el cuerpo, entero con tope y con los timeouts de `UploadConfig` (408).
+- Las partes se leen **en orden**. `texto`/`nombre`/`datos` se juntan con su
+  tope en bytes y luego se validan (caracteres, JSON). El token de Turnstile se
+  verifica **al llegar** y tiene que ir antes de la primera foto (400 si no).
+  Cada foto: se leen sus primeros 12 bytes (bytes mágicos), se toma el
+  semáforo del buzón (con la primera foto; un mensaje sin fotos no lo necesita)
+  y pasa en streaming a `Store::put` con tope de 5 MB (413) o lo que queda de
+  cuota (507). Un campo desconocido o repetido es 400; una parte de foto vacía
+  se ignora.
+- Si algo falla después de guardar fotos, se borran en el acto; si eso falla,
+  las recoge la limpieza (que barre `_buzon/<sitio>/` contra `photos` y lee la
+  hora del uuidv7 del último segmento).
+- **Commit**: `FOR UPDATE` sobre `mailbox_usage`, cuenta del hilo, topes
+  (507: hilo, mensajes del buzón, bytes) e `INSERT`s. El **id del mensaje se
+  asigna con la fila bloqueada**: dentro de un buzón el orden de los ids es el
+  orden en que se hacen visibles, y `despues=<último id>` nunca se salta uno que
+  se confirmó tarde. Depende de una sola réplica (reloj y contador de uuidv7
+  del proceso), como los límites.
+- **Uso**: `used_bytes` cuenta las fotos más los bytes de texto, nombre y datos
+  de cada mensaje (`messages.size_bytes`), para que el tope refleje lo que
+  ocupa en Postgres. `message_count` acota el buzón aunque cada mensaje use un
+  hilo nuevo.
+- **Turnstile**: trait `Verifier` (Cloudflare y falso). Pasa si `success` y el
+  `hostname` es un host del sitio. `invalid-input-secret`,
+  `missing-input-secret`, `internal-error`, un status que no es 2xx o una
+  respuesta ilegible no son un "no" del visitante: son 503 (`VerifierDown`)
+  con error en el log. Timeout de 5 s.
+- **Lectura** (`read.rs`), detrás del mismo middleware de llave: listado con
+  `id > despues ORDER BY id LIMIT n` y las fotos en una segunda consulta;
+  `siguiente` es el último id de la página o `null`. La foto se busca con un
+  join que exige sitio y buzón, y se revisa que la clave esté en
+  `_buzon/<sitio>/<buzon>/`. `leidos` solo cuenta los que cambiaron. Borrar
+  bloquea el uso, junta las claves de las fotos, borra (la cascada se lleva
+  las fotos) y descuenta; los objetos se borran con `delete_later`.
+- **Errores nuevos**: `Forbidden` (403), `MailboxFull` (507, con el motivo),
+  `VerifierDown` (503 con `Retry-After: 10`) y `MethodNotAllowed { allow }`
+  (`POST` en `/_buzon`). El motivo de log de un 400 pasa de `ruta` a
+  `petición`.
+- **Límites aparte**: el buzón tiene su propio `RateLimiter` y su propio
+  semáforo (`MAILBOX_MAX_CONCURRENT`), para que un ataque al formulario
+  público no afecte a la API de subida.
 
 ## 9. Rutas seguras (`path.rs`)
 
@@ -334,7 +412,10 @@ Igual a la del README. La validación al arrancar revisa:
 - cada sitio con al menos un host;
 - llave de 32 caracteres o más y distinta entre sitios;
 - cuotas y límites mayores que 0;
-- `MINIO_ENDPOINT` como URL válida.
+- `MINIO_ENDPOINT` como URL válida;
+- nombre de buzón `[a-z0-9-]` sin `--` (así su clave de variables no tiene
+  `__` y `MAILBOX_<SITIO>__<BUZON>_…` nunca es de dos buzones), sin repetir en
+  el sitio; secreto de Turnstile no vacío.
 
 Prueba: el `{:?}` de cualquier parte de la config no contiene ninguna llave ni
 contraseña.
@@ -361,9 +442,16 @@ contraseña.
   (falla inyectada) → sin fila, uso intacto y nada servido. Limpieza: borra el
   huérfano viejo y respeta el joven. Deducción del `Content-Type`. Invariante de
   `SUM` en cada prueba.
-- **4-5:** cada límite del buzón, una llave que no lee buzones ajenos, una foto
-  con extensión falsa rechazada, Turnstile con verificador falso, ntfy caído sin
-  perder el mensaje y retención con `now` inyectado.
+- **4** (`tests/buzon.rs`, multipart armado a mano, `MemoryStore` y
+  `FakeVerifier`; invariante del uso del buzón en cada prueba): envío y
+  lectura con fotos, cada 400 (sin dejar nada en el almacenamiento), 413, 404
+  de buzones ajenos, 403 por `Origin`, 429 por IP (IPv6 por `/64`) y por hilo,
+  507 por hilo, por mensajes y por bytes, Turnstile (falta, malo, otro host,
+  bueno, después de las fotos, caído, buzón sin Turnstile), 408, 503 sin lugar,
+  llave de otro sitio, paginación y filtros, `leidos`, borrar mensaje e hilo, y
+  limpieza de fotos huérfanas. Unitarias: bytes mágicos, hilo, texto, nombre,
+  datos, config, `siteverify`, `Origin` y la poda del `RateLimiter`.
+- **5:** ntfy caído sin perder el mensaje y retención con `now` inyectado.
 
 Cada etapa: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` y
 `cargo test` contra el Postgres desechable, y su commit.

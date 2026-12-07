@@ -1,7 +1,10 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::Context;
-use publicador::{app, config::Config, store::S3Store, sweep, usage, AppState};
+use publicador::{
+    app, config::Config, mailbox, store::S3Store, sweep, turnstile::CloudflareVerifier, usage,
+    AppState,
+};
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -40,22 +43,44 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    let mailboxes: Vec<(String, String)> = config
+        .sites
+        .iter()
+        .flat_map(|s| s.mailboxes.iter().map(|m| (s.name.clone(), m.name.clone())))
+        .collect();
+    mailbox::db::ensure_mailboxes(&pool, &mailboxes)
+        .await
+        .context("no se pudieron registrar los buzones")?;
+    for stale in mailbox::db::stale_mailboxes(&pool, &mailboxes).await? {
+        tracing::warn!(
+            site = %stale.site,
+            buzon = %stale.mailbox,
+            message_count = stale.message_count,
+            "buzón con mensajes que ya no está en la config; sus datos se conservan"
+        );
+    }
+
     let store = S3Store::new(&config.minio).context("configuración de MinIO inválida")?;
+    let verifier = CloudflareVerifier::new().context("no se pudo armar el cliente de Turnstile")?;
 
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
     tracing::info!(
         %addr,
         bucket = %config.minio.bucket,
         sites = ?names,
+        buzones = ?mailboxes
+            .iter()
+            .map(|(s, m)| format!("{s}/{m}"))
+            .collect::<Vec<_>>(),
         "escuchando"
     );
 
-    let state = AppState::new(pool, Arc::new(store), config);
+    let state = AppState::new(pool, Arc::new(store), Arc::new(verifier), config);
     sweep::spawn(state.pool.clone(), Arc::clone(&state.store), names);
 
     let listener = TcpListener::bind(addr).await?;
-    // La IP del socket es el respaldo de `CF-Connecting-IP` para el límite de
-    // llaves malas.
+    // La IP del socket es el respaldo de `CF-Connecting-IP` para los límites
+    // por IP (llaves malas y buzón).
     let app = app(state).into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())

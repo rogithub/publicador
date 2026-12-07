@@ -1,10 +1,8 @@
-//! `/_api`: subir, borrar y listar archivos, y el uso del sitio. Los handlers
-//! solo traducen HTTP ↔ dominio; la llave ya la revisó [`crate::auth`].
+//! `/_api`: subir, borrar y listar archivos, el uso del sitio y (en
+//! [`crate::mailbox::read`]) el buzón. Los handlers solo traducen HTTP ↔
+//! dominio; la llave ya la revisó [`crate::auth`].
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Instant};
 
 use axum::{
     body::Body,
@@ -14,7 +12,6 @@ use axum::{
     routing::{get, put},
     Extension, Json, Router,
 };
-use futures_util::{stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -22,10 +19,11 @@ use crate::{
     content_type,
     error::{AppError, AppResult},
     files::{self, CommitError, NewFile},
+    objects::delete_later,
     path::{SafePath, SafePrefix},
     quota,
     site::Site,
-    store::{ObjectKey, Store, StoreError},
+    store::{ObjectKey, StoreError},
     sweep,
     upload::{self, Limit, Meter, UploadError},
     AppState,
@@ -34,8 +32,6 @@ use crate::{
 const FILES_PREFIX: &str = "/_api/archivos/";
 const DEFAULT_LIMIT: u32 = 200;
 const MAX_LIMIT: u32 = 1000;
-/// Objetos borrados a la vez al vaciar una carpeta.
-const DELETE_CONCURRENCY: usize = 8;
 
 /// Las rutas de `/_api` (se montan con `nest`, detrás de la llave).
 pub fn router() -> Router<AppState> {
@@ -50,6 +46,7 @@ pub fn router() -> Router<AppState> {
                 .delete(delete_path),
         )
         .route("/uso", get(usage))
+        .nest("/buzon", crate::mailbox::read::router())
         .fallback(not_found)
 }
 
@@ -209,7 +206,7 @@ async fn upload(
     }))
 }
 
-fn content_length(headers: &HeaderMap) -> Option<u64> {
+pub(crate) fn content_length(headers: &HeaderMap) -> Option<u64> {
     headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -227,38 +224,6 @@ fn store_error(err: StoreError, site: &Site, path: &SafePath) -> AppError {
             Some(UploadError::Client(_)) | None => AppError::UploadAborted,
         },
         other => AppError::Storage(format!("sitio {}, ruta {path}: {other}", site.name)),
-    }
-}
-
-/// Borra objetos que ya no tienen fila. Espera `grace` en una tarea aparte para
-/// no cortar a quien los está descargando; si el proceso se apaga antes, los
-/// recoge la limpieza. Con `grace` 0 borra en el acto.
-async fn delete_later(store: &Arc<dyn Store>, keys: Vec<String>, grace: Duration) {
-    if keys.is_empty() {
-        return;
-    }
-    let store = Arc::clone(store);
-    let job = async move {
-        tokio::time::sleep(grace).await;
-        stream::iter(keys)
-            .for_each_concurrent(DELETE_CONCURRENCY, |key| {
-                let store = Arc::clone(&store);
-                async move {
-                    let result = match ObjectKey::new(key.as_str()) {
-                        Ok(k) => store.delete(&k).await.map_err(|e| e.to_string()),
-                        Err(e) => Err(e.to_string()),
-                    };
-                    if let Err(error) = result {
-                        tracing::warn!(%key, %error, "no se pudo borrar el objeto viejo; lo recogerá la limpieza");
-                    }
-                }
-            })
-            .await;
-    };
-    if grace.is_zero() {
-        job.await;
-    } else {
-        tokio::spawn(job);
     }
 }
 

@@ -13,10 +13,14 @@ pub enum AppError {
     BadRequest(String),
     #[error("llave inválida")]
     Unauthorized,
+    /// Origen ajeno o Turnstile que no pasó.
+    #[error("{0}")]
+    Forbidden(String),
     #[error("no encontrado")]
     NotFound,
+    /// `allow` va en el header `Allow`.
     #[error("método no permitido")]
-    MethodNotAllowed,
+    MethodNotAllowed { allow: &'static str },
     #[error("la subida tardó demasiado o se quedó sin mandar datos")]
     UploadTimeout,
     #[error("el archivo pasa del tamaño máximo")]
@@ -29,6 +33,13 @@ pub enum AppError {
     Busy { retry_after: u64 },
     #[error("sin espacio: el sitio llegó a su cuota")]
     InsufficientStorage,
+    /// El buzón o el hilo llegó a su tope; el mensaje dice cuál.
+    #[error("{0}")]
+    MailboxFull(&'static str),
+    /// Cloudflare no respondió al verificar Turnstile. Se rechaza: un buzón
+    /// que pide Turnstile no recibe sin verificar.
+    #[error("no se pudo verificar que no eres un robot, intenta de nuevo")]
+    VerifierDown { retry_after: u64 },
     #[error("error de base de datos")]
     Db(#[from] sqlx::Error),
     /// MinIO falló al guardar o leer. El detalle, con el sitio y la ruta, va
@@ -49,31 +60,38 @@ impl AppError {
         match self {
             AppError::BadRequest(_) | AppError::UploadAborted => StatusCode::BAD_REQUEST,
             AppError::Unauthorized => StatusCode::UNAUTHORIZED,
+            AppError::Forbidden(_) => StatusCode::FORBIDDEN,
             AppError::NotFound => StatusCode::NOT_FOUND,
-            AppError::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            AppError::MethodNotAllowed { .. } => StatusCode::METHOD_NOT_ALLOWED,
             AppError::UploadTimeout => StatusCode::REQUEST_TIMEOUT,
             AppError::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             AppError::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
-            AppError::Busy { .. } => StatusCode::SERVICE_UNAVAILABLE,
-            AppError::InsufficientStorage => StatusCode::INSUFFICIENT_STORAGE,
+            AppError::Busy { .. } | AppError::VerifierDown { .. } => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            AppError::InsufficientStorage | AppError::MailboxFull(_) => {
+                StatusCode::INSUFFICIENT_STORAGE
+            }
             AppError::Db(_) | AppError::Storage(_) | AppError::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
         }
     }
 
-    /// Una palabra para el log de cada subida: por qué no se guardó.
+    /// Una palabra para el log de cada subida o envío: por qué no se guardó.
     pub fn reason(&self) -> &'static str {
         match self {
-            AppError::BadRequest(_) => "ruta",
+            AppError::BadRequest(_) => "petición",
             AppError::Unauthorized => "llave",
-            AppError::NotFound | AppError::MethodNotAllowed => "ruta",
+            AppError::Forbidden(_) => "prohibido",
+            AppError::NotFound | AppError::MethodNotAllowed { .. } => "ruta",
             AppError::UploadTimeout => "timeout",
             AppError::PayloadTooLarge => "tamaño",
             AppError::TooManyRequests { .. } => "velocidad",
             AppError::UploadAborted => "cliente",
             AppError::Busy { .. } => "ocupado",
-            AppError::InsufficientStorage => "cuota",
+            AppError::InsufficientStorage | AppError::MailboxFull(_) => "cuota",
+            AppError::VerifierDown { .. } => "turnstile",
             AppError::Db(_) => "bd",
             AppError::Storage(_) => "almacenamiento",
             AppError::Internal(_) => "interno",
@@ -96,13 +114,15 @@ impl IntoResponse for AppError {
         // 404 de un archivo que se sube un minuto después.
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         match self {
-            AppError::MethodNotAllowed => {
-                headers.insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+            AppError::MethodNotAllowed { allow } => {
+                headers.insert(header::ALLOW, HeaderValue::from_static(allow));
             }
             AppError::Unauthorized => {
                 headers.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
             }
-            AppError::TooManyRequests { retry_after } | AppError::Busy { retry_after } => {
+            AppError::TooManyRequests { retry_after }
+            | AppError::Busy { retry_after }
+            | AppError::VerifierDown { retry_after } => {
                 headers.insert(header::RETRY_AFTER, HeaderValue::from(retry_after));
             }
             _ => {}
@@ -130,7 +150,10 @@ mod tests {
             ),
             (AppError::Storage("x".into()), 500, "almacenamiento"),
             (AppError::Db(sqlx::Error::PoolTimedOut), 500, "bd"),
-            (AppError::BadRequest("x".into()), 400, "ruta"),
+            (AppError::BadRequest("x".into()), 400, "petición"),
+            (AppError::Forbidden("x".into()), 403, "prohibido"),
+            (AppError::MailboxFull("x"), 507, "cuota"),
+            (AppError::VerifierDown { retry_after: 5 }, 503, "turnstile"),
         ] {
             assert_eq!(err.status().as_u16(), status, "{err:?}");
             assert_eq!(err.reason(), reason, "{err:?}");
@@ -144,5 +167,9 @@ mod tests {
         assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
         let res = AppError::Unauthorized.into_response();
         assert_eq!(res.headers()[header::WWW_AUTHENTICATE], "Bearer");
+        let res = AppError::MethodNotAllowed { allow: "POST" }.into_response();
+        assert_eq!(res.headers()[header::ALLOW], "POST");
+        let res = AppError::VerifierDown { retry_after: 10 }.into_response();
+        assert_eq!(res.headers()[header::RETRY_AFTER], "10");
     }
 }

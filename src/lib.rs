@@ -12,6 +12,9 @@ pub mod content_type;
 pub mod error;
 pub mod files;
 pub mod host;
+pub mod ip;
+pub mod mailbox;
+pub mod objects;
 pub mod path;
 pub mod quota;
 pub mod range;
@@ -21,23 +24,28 @@ pub mod serve;
 pub mod site;
 pub mod store;
 pub mod sweep;
+pub mod turnstile;
 pub mod upload;
 pub mod usage;
 
 use std::{sync::Arc, time::Duration};
 
 use axum::{
+    extract::DefaultBodyLimit,
     extract::State,
     http::{header, HeaderValue, StatusCode},
     middleware,
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Router,
 };
 use sqlx::PgPool;
 use tower_http::trace::TraceLayer;
 
-use crate::{config::Config, ratelimit::RateLimiter, store::Store, upload::UploadSlots};
+use crate::{
+    config::Config, error::AppError, ratelimit::RateLimiter, store::Store, turnstile::Verifier,
+    upload::UploadSlots,
+};
 
 /// Tiempo máximo de cada revisión de `/readyz`.
 const READY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -51,17 +59,33 @@ pub struct AppState {
     pub limiter: Arc<RateLimiter>,
     /// Lugares para subir en todo el servicio.
     pub uploads: Arc<UploadSlots>,
+    /// Envíos al buzón por IP y por hilo. Aparte del de la API: un ataque al
+    /// formulario público no llena el mapa con el que se cuentan las subidas.
+    pub mailbox_limiter: Arc<RateLimiter>,
+    /// Lugares para envíos con fotos, aparte de los de la API.
+    pub mailbox_slots: Arc<UploadSlots>,
+    pub verifier: Arc<dyn Verifier>,
 }
 
 impl AppState {
-    pub fn new(pool: PgPool, store: Arc<dyn Store>, config: Config) -> Self {
-        let uploads = UploadSlots::new(config.uploads.max_concurrent, config.uploads.queue_wait);
+    pub fn new(
+        pool: PgPool,
+        store: Arc<dyn Store>,
+        verifier: Arc<dyn Verifier>,
+        config: Config,
+    ) -> Self {
+        let wait = config.uploads.queue_wait;
+        let uploads = UploadSlots::new(config.uploads.max_concurrent, wait);
+        let mailbox_slots = UploadSlots::new(config.mailbox.max_concurrent, wait);
         Self {
             pool,
             store,
             config: Arc::new(config),
             limiter: Arc::new(RateLimiter::new()),
             uploads: Arc::new(uploads),
+            mailbox_limiter: Arc::new(RateLimiter::new()),
+            mailbox_slots: Arc::new(mailbox_slots),
+            verifier,
         }
     }
 }
@@ -75,9 +99,16 @@ pub fn app(state: AppState) -> Router {
             auth::require_site_key,
         ))
         .layer(middleware::map_response(no_store_response));
+    // El buzón público: sin llave, el `Host` decide el sitio.
+    let mailbox = post(mailbox::submit::submit)
+        // El tope real lo pone `submit.rs`, también sin `Content-Length`.
+        .layer(DefaultBodyLimit::disable())
+        .fallback(|| async { AppError::MethodNotAllowed { allow: "POST" } })
+        .layer(middleware::map_response(no_store_response));
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/_buzon/{buzon}/{hilo}", mailbox)
         .nest("/_api", api)
         // Todo lo demás es de los sitios (el `Host` decide cuál).
         .fallback(serve::site_file)

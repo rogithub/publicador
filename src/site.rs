@@ -2,18 +2,24 @@
 //!
 //! Agregar un sitio es configuración (ver README): `SITES=visor-example`
 //! y, por sitio, `SITE_HOSTS_<SITIO>` y `SITE_TOKEN_<SITIO>` (obligatorios)
-//! más `SITE_QUOTA_MB_<SITIO>` y `SITE_UPLOADS_PER_MIN_<SITIO>` (opcionales).
+//! más `SITE_QUOTA_MB_<SITIO>`, `SITE_UPLOADS_PER_MIN_<SITIO>` y sus buzones
+//! (opcionales, ver [`crate::mailbox::config`]).
 
 use std::{collections::HashMap, sync::Arc};
 
 use anyhow::{bail, Context};
 
-use crate::{config::parse_or, host::normalize_host, secret::Secret};
+use crate::{
+    config::parse_or,
+    host::normalize_host,
+    mailbox::config::{parse_mailboxes, Mailbox},
+    secret::Secret,
+};
 
 const DEFAULT_QUOTA_MB: u64 = 5 * 1024;
 const DEFAULT_UPLOADS_PER_MIN: u32 = 300;
 const MAX_NAME_LEN: usize = 63;
-const BYTES_PER_MB: u64 = 1024 * 1024;
+pub(crate) const BYTES_PER_MB: u64 = 1024 * 1024;
 
 #[derive(Debug)]
 pub struct Site {
@@ -23,6 +29,14 @@ pub struct Site {
     pub token: Secret,
     pub quota_bytes: u64,
     pub uploads_per_min: u32,
+    /// Los buzones del sitio; se leen con la llave del sitio.
+    pub mailboxes: Vec<Mailbox>,
+}
+
+impl Site {
+    pub fn mailbox(&self, name: &str) -> Option<&Mailbox> {
+        self.mailboxes.iter().find(|m| m.name == name)
+    }
 }
 
 /// Los sitios configurados, con búsqueda por host.
@@ -49,7 +63,7 @@ impl Sites {
 
 /// `visor-example` → `VISOR_EXAMPLE`, para armar los nombres de sus
 /// variables de entorno.
-fn env_key(name: &str) -> String {
+pub(crate) fn env_key(name: &str) -> String {
     name.to_ascii_uppercase().replace('-', "_")
 }
 
@@ -160,6 +174,7 @@ fn parse_site(
         token: Secret::new(token),
         quota_bytes,
         uploads_per_min,
+        mailboxes: parse_mailboxes(get, &key)?,
     })
 }
 

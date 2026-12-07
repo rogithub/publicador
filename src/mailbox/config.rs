@@ -1,0 +1,246 @@
+//! Buzones de cada sitio, desde variables de entorno (ver README):
+//!
+//! - `SITE_MAILBOXES_<SITIO>=cocinas,contacto` (opcional);
+//! - por buzón, con la clave `<SITIO>__<BUZON>`: `MAILBOX_<CLAVE>_QUOTA_MB`,
+//!   `…_MAX_MESSAGES`, `…_MESSAGES_PER_THREAD` y `…_TURNSTILE_SECRET`;
+//! - globales: `MAILBOX_PER_IP_PER_MIN`, `MAILBOX_PER_THREAD_PER_MIN` y
+//!   `MAILBOX_MAX_CONCURRENT`.
+
+use anyhow::{bail, Context};
+
+use crate::{
+    config::parse_or,
+    secret::Secret,
+    site::{env_key, BYTES_PER_MB},
+};
+
+const DEFAULT_QUOTA_MB: u64 = 1024;
+const DEFAULT_MAX_MESSAGES: u64 = 20_000;
+const DEFAULT_MESSAGES_PER_THREAD: u64 = 500;
+const MAX_NAME_LEN: usize = 63;
+
+#[derive(Debug)]
+pub struct Mailbox {
+    pub name: String,
+    /// Bytes de todo el buzón: fotos más texto, nombre y datos de cada
+    /// mensaje. No cuenta para la cuota del sitio.
+    pub quota_bytes: u64,
+    pub max_messages: u64,
+    pub messages_per_thread: u64,
+    /// Si está, el buzón **exige** Turnstile.
+    pub turnstile_secret: Option<Secret>,
+}
+
+/// Lo que comparten todos los buzones.
+#[derive(Debug, Clone)]
+pub struct MailboxLimits {
+    /// Envíos por minuto por IP (una IPv6 cuenta por su `/64`).
+    pub per_ip_per_min: u32,
+    /// Envíos por minuto a un mismo hilo, vengan de donde vengan.
+    pub per_thread_per_min: u32,
+    /// Envíos con fotos a la vez, aparte de las subidas de la API.
+    pub max_concurrent: usize,
+}
+
+impl MailboxLimits {
+    pub fn from_lookup(get: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let positive = |name: &str, default: u32| -> anyhow::Result<u32> {
+            let value: u32 = parse_or(get, name, default)?;
+            if value == 0 {
+                bail!("{name} debe ser mayor que 0");
+            }
+            Ok(value)
+        };
+        Ok(Self {
+            per_ip_per_min: positive("MAILBOX_PER_IP_PER_MIN", 5)?,
+            per_thread_per_min: positive("MAILBOX_PER_THREAD_PER_MIN", 10)?,
+            max_concurrent: usize::try_from(positive("MAILBOX_MAX_CONCURRENT", 2)?)
+                .context("MAILBOX_MAX_CONCURRENT inválido")?,
+        })
+    }
+}
+
+/// Los buzones de un sitio. `site_key` es la clave de sus variables
+/// (`VISOR_EXAMPLE`).
+pub fn parse_mailboxes(
+    get: &impl Fn(&str) -> Option<String>,
+    site_key: &str,
+) -> anyhow::Result<Vec<Mailbox>> {
+    let Some(raw) = get(&format!("SITE_MAILBOXES_{site_key}")) else {
+        return Ok(Vec::new());
+    };
+    let mut list: Vec<Mailbox> = Vec::new();
+    for name in raw
+        .split(',')
+        .map(|n| n.trim().to_ascii_lowercase())
+        .filter(|n| !n.is_empty())
+    {
+        validate_name(&name)?;
+        if list.iter().any(|m| m.name == name) {
+            bail!("buzón repetido en SITE_MAILBOXES_{site_key}: {name}");
+        }
+        list.push(parse_mailbox(get, site_key, name)?);
+    }
+    Ok(list)
+}
+
+fn parse_mailbox(
+    get: &impl Fn(&str) -> Option<String>,
+    site_key: &str,
+    name: String,
+) -> anyhow::Result<Mailbox> {
+    // Doble `_` entre sitio y buzón. Como el nombre del buzón no puede tener
+    // `--`, su clave no tiene `__` y dos buzones nunca comparten variables.
+    let prefix = format!("MAILBOX_{site_key}__{}", env_key(&name));
+    let positive = |suffix: &str, default: u64| -> anyhow::Result<u64> {
+        let var = format!("{prefix}_{suffix}");
+        let value: u64 = parse_or(get, &var, default)?;
+        if value == 0 {
+            bail!("{var} debe ser mayor que 0");
+        }
+        Ok(value)
+    };
+    let quota_bytes = positive("QUOTA_MB", DEFAULT_QUOTA_MB)?
+        .checked_mul(BYTES_PER_MB)
+        .with_context(|| format!("{prefix}_QUOTA_MB inválido"))?;
+    let turnstile_secret = match get(&format!("{prefix}_TURNSTILE_SECRET")) {
+        Some(s) if s.trim().is_empty() => bail!("{prefix}_TURNSTILE_SECRET está vacío"),
+        Some(s) => Some(Secret::new(s.trim())),
+        None => None,
+    };
+    Ok(Mailbox {
+        quota_bytes,
+        max_messages: positive("MAX_MESSAGES", DEFAULT_MAX_MESSAGES)?,
+        messages_per_thread: positive("MESSAGES_PER_THREAD", DEFAULT_MESSAGES_PER_THREAD)?,
+        turnstile_secret,
+        name,
+    })
+}
+
+/// Minúsculas, números y `-`, sin `-` al inicio, al final ni repetido.
+fn validate_name(name: &str) -> anyhow::Result<()> {
+    let valid = !name.is_empty()
+        && name.len() <= MAX_NAME_LEN
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && !name.contains("--");
+    if !valid {
+        bail!(
+            "nombre de buzón inválido: '{name}' (minúsculas, números y '-' sin repetir, hasta {MAX_NAME_LEN})"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    const SECRET: &str = "0x4AAAAAAAsecreto-de-turnstile";
+
+    fn parse(vars: &[(&str, &str)]) -> anyhow::Result<Vec<Mailbox>> {
+        let vars: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        parse_mailboxes(&|k: &str| vars.get(k).cloned(), "VISOR_EXAMPLE")
+    }
+
+    fn err(vars: &[(&str, &str)]) -> String {
+        format!("{:#}", parse(vars).unwrap_err())
+    }
+
+    #[test]
+    fn sin_variable_no_hay_buzones() {
+        assert!(parse(&[]).unwrap().is_empty());
+        assert!(parse(&[("SITE_MAILBOXES_VISOR_EXAMPLE", " , ")])
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn lee_buzones_con_defaults_y_propios() {
+        let list = parse(&[
+            ("SITE_MAILBOXES_VISOR_EXAMPLE", " Cocinas, mis-dudas "),
+            ("MAILBOX_VISOR_EXAMPLE__MIS_DUDAS_QUOTA_MB", "10"),
+            ("MAILBOX_VISOR_EXAMPLE__MIS_DUDAS_MAX_MESSAGES", "100"),
+            ("MAILBOX_VISOR_EXAMPLE__MIS_DUDAS_MESSAGES_PER_THREAD", "7"),
+            ("MAILBOX_VISOR_EXAMPLE__MIS_DUDAS_TURNSTILE_SECRET", SECRET),
+        ])
+        .unwrap();
+        let cocinas = &list[0];
+        assert_eq!(cocinas.name, "cocinas");
+        assert_eq!(cocinas.quota_bytes, 1024 * 1024 * 1024);
+        assert_eq!(cocinas.max_messages, 20_000);
+        assert_eq!(cocinas.messages_per_thread, 500);
+        assert!(cocinas.turnstile_secret.is_none());
+        let dudas = &list[1];
+        assert_eq!(dudas.name, "mis-dudas");
+        assert_eq!(dudas.quota_bytes, 10 * 1024 * 1024);
+        assert_eq!(dudas.max_messages, 100);
+        assert_eq!(dudas.messages_per_thread, 7);
+        assert_eq!(dudas.turnstile_secret.as_ref().unwrap().expose(), SECRET);
+    }
+
+    #[test]
+    fn rechaza_configuraciones_malas() {
+        let list = "SITE_MAILBOXES_VISOR_EXAMPLE";
+        assert!(err(&[(list, "a,a")]).contains("repetido"));
+        for bad in ["_buzon", "-a", "a-", "a--b", "a.b", "a_b", &"x".repeat(64)] {
+            assert!(err(&[(list, bad)]).contains("inválido"), "{bad}");
+        }
+        for (var, value, msg) in [
+            ("MAILBOX_VISOR_EXAMPLE__A_QUOTA_MB", "0", "mayor que 0"),
+            ("MAILBOX_VISOR_EXAMPLE__A_QUOTA_MB", "-1", "inválido"),
+            (
+                "MAILBOX_VISOR_EXAMPLE__A_QUOTA_MB",
+                "99999999999999999",
+                "inválido",
+            ),
+            ("MAILBOX_VISOR_EXAMPLE__A_MAX_MESSAGES", "0", "mayor que 0"),
+            (
+                "MAILBOX_VISOR_EXAMPLE__A_MESSAGES_PER_THREAD",
+                "0",
+                "mayor que 0",
+            ),
+            ("MAILBOX_VISOR_EXAMPLE__A_TURNSTILE_SECRET", "  ", "vacío"),
+        ] {
+            let e = err(&[(list, "a"), (var, value)]);
+            assert!(e.contains(msg), "{var}={value}: {e}");
+        }
+    }
+
+    #[test]
+    fn limites_globales() {
+        let vars: HashMap<&str, &str> = HashMap::new();
+        let get = |k: &str| vars.get(k).map(|v| (*v).to_string());
+        let l = MailboxLimits::from_lookup(&get).unwrap();
+        assert_eq!(
+            (l.per_ip_per_min, l.per_thread_per_min, l.max_concurrent),
+            (5, 10, 2)
+        );
+        for name in [
+            "MAILBOX_PER_IP_PER_MIN",
+            "MAILBOX_PER_THREAD_PER_MIN",
+            "MAILBOX_MAX_CONCURRENT",
+        ] {
+            let get = |k: &str| (k == name).then(|| "0".to_string());
+            assert!(MailboxLimits::from_lookup(&get).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn el_debug_no_muestra_el_secreto() {
+        let list = parse(&[
+            ("SITE_MAILBOXES_VISOR_EXAMPLE", "a"),
+            ("MAILBOX_VISOR_EXAMPLE__A_TURNSTILE_SECRET", SECRET),
+        ])
+        .unwrap();
+        assert!(!format!("{list:?}").contains(SECRET));
+    }
+}

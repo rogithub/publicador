@@ -12,8 +12,8 @@ en el mismo commit.
 
 ## Estado
 
-Etapas 1, 2 y 3 (API de subida) terminadas; la 3 está en revisión. Después,
-Rodrigo despliega y prueba de punta a punta antes de la **4, buzón**.
+Etapas 1 a 3 terminadas y aprobadas; la **4 (buzón: recibir y leer)** está
+en revisión. Sigue la **5**: avisos por ntfy y retención de hilos viejos.
 Actualiza esta línea al cerrar cada etapa.
 
 ## Forma de trabajo

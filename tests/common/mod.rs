@@ -23,7 +23,9 @@ use http_body_util::BodyExt;
 use publicador::{
     app,
     config::Config,
+    mailbox,
     store::{MemoryStore, ObjectKey, Store},
+    turnstile::FakeVerifier,
     usage, AppState,
 };
 use sqlx::PgPool;
@@ -70,10 +72,29 @@ pub async fn test_app(pool: PgPool, store: Arc<MemoryStore>) -> Router {
 }
 
 pub async fn test_app_with(pool: PgPool, store: Arc<MemoryStore>, config: Config) -> Router {
+    let verifier = Arc::new(FakeVerifier::new(HOST));
+    test_app_full(pool, store, verifier, config).await
+}
+
+/// Con el verificador de Turnstile a la mano (para tirarlo o contar llamadas).
+pub async fn test_app_full(
+    pool: PgPool,
+    store: Arc<MemoryStore>,
+    verifier: Arc<FakeVerifier>,
+    config: Config,
+) -> Router {
     usage::ensure_sites(&pool, &config.sites.names())
         .await
         .unwrap();
-    app(AppState::new(pool, store, config))
+    let mailboxes: Vec<(String, String)> = config
+        .sites
+        .iter()
+        .flat_map(|s| s.mailboxes.iter().map(|m| (s.name.clone(), m.name.clone())))
+        .collect();
+    mailbox::db::ensure_mailboxes(&pool, &mailboxes)
+        .await
+        .unwrap();
+    app(AppState::new(pool, store, verifier, config))
 }
 
 /// Un sha256 de mentira pero estable: en la etapa 2 nadie lo recalcula.

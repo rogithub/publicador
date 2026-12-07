@@ -255,11 +255,11 @@ async fn add_usage(
 }
 
 /// Los tamaños en la BD nunca son negativos (hay un `CHECK`).
-fn to_u64(n: i64) -> u64 {
+pub(crate) fn to_u64(n: i64) -> u64 {
     u64::try_from(n).unwrap_or(0)
 }
 
 /// Los tamaños vienen acotados por `MAX_FILE_MB`; nunca llegan a `i64::MAX`.
-fn to_i64(n: u64) -> i64 {
+pub(crate) fn to_i64(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }

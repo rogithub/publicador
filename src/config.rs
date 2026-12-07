@@ -3,6 +3,7 @@ use std::time::Duration;
 use anyhow::{bail, Context};
 
 use crate::{
+    mailbox::config::MailboxLimits,
     secret::Secret,
     site::{parse_sites, Sites},
 };
@@ -24,6 +25,7 @@ pub struct Config {
     pub uploads: UploadConfig,
     /// Intentos con llave mala por minuto y por IP antes de responder 429.
     pub auth_failures_per_min: u32,
+    pub mailbox: MailboxLimits,
 }
 
 /// Límites de las subidas: acotan la memoria y que un cliente lento no acapare
@@ -124,6 +126,7 @@ impl Config {
             sites,
             uploads,
             auth_failures_per_min,
+            mailbox: MailboxLimits::from_lookup(&get)?,
         })
     }
 }

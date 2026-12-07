@@ -5,9 +5,9 @@ varios clientes, cada uno con su llave. Rust (axum + sqlx) sobre Postgres
 (metadatos y cuotas) y MinIO (los archivos). No ejecuta código del lado del
 servidor.
 
-Más adelante tendrá un **buzón**: mensajes con fotos que los visitantes de un
-sitio mandan sin iniciar sesión y que el dueño del sitio lee con su llave, con
-aviso al celular por ntfy.
+También tiene un **buzón**: mensajes con fotos que los visitantes de un sitio
+mandan sin iniciar sesión y que el dueño del sitio lee con su llave (después,
+con aviso al celular por ntfy).
 
 > **Estado: en construcción.** Este README describe lo que el servicio va a
 > hacer. Mientras una etapa no esté ✅, no programes contra esa parte.
@@ -17,8 +17,8 @@ aviso al celular por ntfy.
 | 0 | Plan | ✅ |
 | 1 | Esqueleto: config, salud, migraciones, almacenamiento, CI | ✅ |
 | 2 | Servir sitios (solo lectura) | ✅ |
-| 3 | API de subida (aquí ya sirve para el visor de cocinas) | 🔍 en revisión |
-| 4 | Buzón: recibir y leer | ⏳ |
+| 3 | API de subida (aquí ya sirve para el visor de cocinas) | ✅ |
+| 4 | Buzón: recibir y leer | 🔍 en revisión |
 | 5 | Avisos por ntfy y limpieza de hilos viejos | ⏳ |
 
 ## Un solo puerto, el `Host` decide el sitio
@@ -149,7 +149,7 @@ Errores, siempre como `{"error": "mensaje"}`:
 Cada `PUT` deja una línea en el log (`subida` o `subida fallida`) con el sitio,
 la ruta, los bytes recibidos, la duración en ms, el status y, si falló, el
 `motivo`: `tamaño`, `cuota`, `timeout`, `cliente`, `ocupado`, `velocidad`,
-`almacenamiento`, `bd` o `ruta`. Nunca la llave.
+`almacenamiento`, `bd`, `petición` (un 400) o `ruta`. Nunca la llave.
 
 ### `Content-Type`
 
@@ -208,26 +208,162 @@ subir(llave, 'visor.example.com', 'cocinas/k3x9a2m7qp/a2/modelo.bin',
       'modelo.bin', 'application/octet-stream')
 ```
 
-## Buzón y avisos (etapas 4 y 5)
+## Buzón
 
-El contrato está en las fichas de los componentes (buzón y avisos), con estos
-cambios ya aceptados:
+Los visitantes de un sitio mandan mensajes con fotos sin iniciar sesión, y el
+dueño los lee con **la llave de su sitio** (los buzones no tienen llave
+propia). Cada sitio declara sus buzones en la config
+(`SITE_MAILBOXES_<SITIO>`, ver [Configuración](#configuración)). Un buzón que
+no es del sitio del host responde 404.
 
-- **Envío público**: `POST /_buzon/{buzon}/{hilo}` en `multipart/form-data`
-  (`texto`, `nombre`, `datos` JSON ≤ 16 KB, hasta 5 fotos JPG/PNG/WebP ≤ 5 MB,
-  con el tipo validado por su contenido). Hay límites por IP real y por hilo.
-- **Cloudflare Turnstile** opcional por buzón: el campo
-  `cf-turnstile-response` se valida contra `siteverify`.
-- **Lectura con la llave del sitio** (los buzones no tienen llave propia): la
-  paginación va **por `id`**, no por fecha:
-  `GET /_api/buzon/{buzon}/mensajes?despues=<id>&limite=…`, y la respuesta trae
-  `siguiente` con el `id` del último mensaje. Los `id` son UUIDv7 (ordenados por
-  tiempo).
-- **Borrar un mensaje suelto**: `DELETE /_api/buzon/{buzon}/mensajes/{id}`.
-  También se puede borrar un hilo completo.
-- **Tope propio por buzón**: las fotos **no** cuentan contra la cuota del
-  sitio, para que nadie pueda llenarla desde un formulario público y bloquear
-  las publicaciones.
+### Enviar (público)
+
+`POST /_buzon/{buzon}/{hilo}` al host del sitio, en `multipart/form-data`.
+Responde `201 {"id": "…"}`.
+
+| Campo | | Límite |
+|---|---|---|
+| `texto` | obligatorio | 4000 caracteres |
+| `nombre` | opcional | 100 caracteres, una línea |
+| `datos` | opcional | JSON válido de hasta 16 KB (p. ej. el modelo y el precio que se estaba viendo) |
+| `fotos` | hasta 5 | JPG, PNG o WebP de hasta 5 MB cada una |
+| `cf-turnstile-response` | si el buzón tiene Turnstile | lo pone el widget |
+
+- El tipo de cada foto se decide por **sus primeros bytes**, no por la
+  extensión ni por lo que diga el navegador; se guarda y se sirve con el tipo
+  detectado. HEIC (iPhone) no se acepta: hay que convertirlo a JPG en el
+  navegador antes de mandarlo. Un `<input type=file>` sin archivo se ignora.
+- Un campo desconocido o repetido es 400.
+- El `hilo` agrupa una conversación (p. ej. el código de una cotización):
+  letras, números, `.`, `_`, `~` y `-`, hasta 64. **Lo elige quien manda y no
+  prueba nada**: cualquiera puede mandar a cualquier hilo.
+- Si la petición trae `Origin` (todo navegador lo manda en un `POST`), tiene
+  que ser un host del sitio; si no, 403. Sin `Origin` (curl, una app) pasa:
+  para eso está Turnstile.
+- **Turnstile** es opcional por buzón (`…_TURNSTILE_SECRET`). Si el buzón lo
+  tiene, el token se verifica con Cloudflare (`siteverify`) y además tiene que
+  venir de una página de un host del sitio. Si Cloudflare no responde, el
+  envío se rechaza con 503: un buzón con Turnstile no recibe sin verificar.
+- El campo `cf-turnstile-response` tiene que ir **antes de las fotos** (si no,
+  400): se verifica en cuanto llega, y así no se guarda ninguna foto antes de
+  saber que no es un robot. Con el widget dentro del `<form>`, basta con
+  ponerlo antes de los `<input type=file>`.
+- La **IP del remitente no se guarda**: solo se usa, en memoria, para el
+  límite por IP. El log de cada envío (`buzón: mensaje` o `buzón: mensaje
+  rechazado`) lleva el sitio, el buzón, el hilo, cuántas fotos, los bytes, la
+  duración, el status y el `motivo`; ni la IP ni el contenido.
+
+| Status | Cuándo |
+|---|---|
+| `400` | Campo que falta, sobra, se repite o es inválido; una foto que no es JPG, PNG ni WebP; hilo inválido; token de Turnstile después de las fotos; el cliente cortó el envío |
+| `403` | `Origin` ajeno, o Turnstile que falta o no pasó |
+| `404` | El buzón no es de este sitio |
+| `408` | El envío pasó `UPLOAD_IDLE_TIMEOUT_SECS` sin mandar datos, o pasó de `UPLOAD_TOTAL_TIMEOUT_SECS` |
+| `413` | Una foto de más de 5 MB, o un cuerpo de más de 25 MB + 64 KB (por `Content-Length` se rechaza sin leerlo) |
+| `429` | Demasiados envíos por minuto desde la IP o al mismo hilo (trae `Retry-After`) |
+| `503` | No hay lugar para recibir fotos, o Cloudflare no respondió al verificar Turnstile (trae `Retry-After`) |
+| `507` | El buzón está lleno, llegó a su máximo de mensajes, o el hilo llegó al suyo |
+
+```html
+<form id="buzon">
+  <input name="nombre" maxlength="100">
+  <textarea name="texto" maxlength="4000" required></textarea>
+  <!-- El widget va antes de las fotos. -->
+  <div class="cf-turnstile" data-sitekey="…"></div>
+  <input type="file" name="fotos" accept="image/jpeg,image/png,image/webp" multiple>
+  <button>Enviar</button>
+</form>
+<script>
+  document.getElementById("buzon").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const form = new FormData(e.target);
+    form.append("datos", JSON.stringify({ modelo: "isla", precio: 12500 }));
+    const res = await fetch("/_buzon/cocinas/COT-2026-118", { method: "POST", body: form });
+    const { id, error } = await res.json();
+    // 201 → id; si no, `error` trae el motivo en español.
+  });
+</script>
+```
+
+### Leer (con la llave del sitio)
+
+| Método y ruta | Qué hace |
+|---|---|
+| `GET /_api/buzon/{buzon}/mensajes?hilo=&despues=&no_leidos=1&limite=` | Mensajes del más viejo al más nuevo (`limite` de 1 a 200, 50 por defecto) |
+| `GET /_api/buzon/{buzon}/fotos/{id}` | Una foto, con su tipo |
+| `POST /_api/buzon/{buzon}/leidos` | `{"ids": [...]}` (hasta 1000) → `{"marcados": n}`, los que cambiaron |
+| `DELETE /_api/buzon/{buzon}/mensajes/{id}` | Un mensaje con sus fotos → `204`, o `404` |
+| `DELETE /_api/buzon/{buzon}/hilos/{hilo}` | Todo el hilo → `{"borrados": n}` |
+
+```json
+{
+  "mensajes": [
+    {
+      "id": "01a2527c-588d-7256-a920-1a3db5803dc6",
+      "hilo": "COT-2026-118",
+      "fecha": "2026-12-07T21:50:10Z",
+      "nombre": "Ana",
+      "texto": "¿Se puede en nogal?",
+      "datos": { "modelo": "isla", "precio": 12500 },
+      "fotos": [{ "id": "01a2527c-5698-76fd-b960-f54ece07c092", "tipo": "image/jpeg", "bytes": 418304 }],
+      "leido": false
+    }
+  ],
+  "siguiente": "01a2527c-588d-7256-a920-1a3db5803dc6"
+}
+```
+
+- La paginación va **por `id`** (UUIDv7, ordenados por tiempo), no por fecha.
+  `siguiente` es el `id` del último mensaje de la página (`null` si vino
+  vacía). Se guarda y se vuelve a pedir con `despues=<siguiente>`; se terminó
+  cuando la página viene con menos de `limite`. Lo mismo sirve para preguntar
+  "¿hay algo nuevo?" de vez en cuando: un mensaje que llega después siempre
+  tiene un `id` mayor que todos los ya visibles, así que no se salta ninguno.
+- `fecha` va en UTC.
+- **`texto`, `nombre`, `datos` e `hilo` los escribió un desconocido.** El
+  servicio quita los caracteres de control, pero no "limpia" HTML: el panel
+  del dueño tiene que mostrarlos **como texto** (`textContent`, no
+  `innerHTML`), nunca como HTML.
+- Las fotos solo se bajan con la llave; no hay URL pública.
+
+```ruby
+require "net/http"
+require "json"
+
+uri = URI("https://visor.example.com/_api/buzon/cocinas/mensajes")
+despues = File.exist?("ultimo-id") ? File.read("ultimo-id") : nil
+loop do
+  uri.query = URI.encode_www_form({ despues: despues, limite: 200 }.compact)
+  req = Net::HTTP::Get.new(uri)
+  req["Authorization"] = "Bearer #{ENV.fetch('PUBLICADOR_TOKEN')}"
+  res = Net::HTTP.start(uri.host, uri.port, use_ssl: true) { |http| http.request(req) }
+  pagina = JSON.parse(res.body)
+  pagina["mensajes"].each do |m|
+    puts "#{m['fecha']} [#{m['hilo']}] #{m['nombre']}: #{m['texto']}"
+  end
+  despues = pagina["siguiente"] || despues
+  break if pagina["mensajes"].size < 200
+end
+File.write("ultimo-id", despues) if despues
+```
+
+### Topes del buzón
+
+Cada buzón tiene su **propio tope**, que **no** cuenta contra la cuota de
+publicación del sitio: nadie puede llenar la cuota desde un formulario público
+y bloquear las publicaciones.
+
+- **Espacio** (`…_QUOTA_MB`): las fotos más el texto, el nombre y los datos
+  de cada mensaje.
+- **Mensajes en todo el buzón** (`…_MAX_MESSAGES`): sin este, un hilo nuevo
+  por mensaje le daría la vuelta al tope por hilo.
+- **Mensajes por hilo** (`…_MESSAGES_PER_THREAD`).
+
+Al llegar a cualquiera, 507 hasta que el dueño borre mensajes. El uso se lleva
+exacto en Postgres, como el de los sitios.
+
+### Avisos y limpieza (etapa 5)
+
 - **Aviso por ntfy** al llegar un mensaje. Si ntfy falla, el mensaje no se
   pierde.
 - **Limpieza**: los hilos sin mensajes en 6 meses se borran con sus fotos. El
@@ -255,23 +391,34 @@ cambios ya aceptados:
 | `UPLOAD_TOTAL_TIMEOUT_SECS` | no | `600` | Tiempo máximo de una subida completa |
 | `OLD_OBJECT_GRACE_SECS` | no | `30` | Espera antes de borrar en MinIO un archivo reemplazado o borrado, para no cortar a quien lo descarga en ese momento (`0`: en el acto) |
 | `AUTH_FAILURES_PER_MIN` | no | `30` | Llaves malas por minuto desde una IP (`CF-Connecting-IP`, o la del socket) antes de responder 429 |
+| `SITE_MAILBOXES_<SITIO>` | no | | Buzones del sitio, separados por comas (p. ej. `cocinas`): minúsculas, números y `-` sin repetir |
+| `MAILBOX_<SITIO>__<BUZON>_QUOTA_MB` | no | `1024` | Espacio del buzón: fotos más texto, nombre y datos |
+| `MAILBOX_<SITIO>__<BUZON>_MAX_MESSAGES` | no | `20000` | Mensajes en todo el buzón |
+| `MAILBOX_<SITIO>__<BUZON>_MESSAGES_PER_THREAD` | no | `500` | Mensajes por hilo |
+| `MAILBOX_<SITIO>__<BUZON>_TURNSTILE_SECRET` | no | | Secreto de Turnstile. Si está, el buzón **exige** Turnstile |
+| `MAILBOX_PER_IP_PER_MIN` | no | `5` | Envíos al buzón por minuto desde una IP (una IPv6 cuenta por su `/64`) |
+| `MAILBOX_PER_THREAD_PER_MIN` | no | `10` | Envíos por minuto a un mismo hilo, de cualquier IP |
+| `MAILBOX_MAX_CONCURRENT` | no | `2` | Envíos con fotos a la vez, aparte de las subidas de la API (que un formulario público no deje a la API en 503) |
 | `PORT` | no | `3000` | Único puerto (sitios, API y salud) |
 | `RUST_LOG` | no | `info` | |
 
 `<SITIO>` es el nombre en mayúsculas con `-` cambiado por `_`
-(`visor-example` → `SITE_TOKEN_VISOR_EXAMPLE`). Si algo falta o está
-mal, el servicio no arranca. Agregar un sitio es solo configuración. Para
+(`visor-example` → `SITE_TOKEN_VISOR_EXAMPLE`), y lo mismo `<BUZON>`, con
+**doble** `_` entre los dos (`MAILBOX_VISOR_EXAMPLE__COCINAS_QUOTA_MB`). Si
+algo falta o está mal, el servicio no arranca. Agregar un sitio es solo configuración. Para
 revocar una llave basta con cambiarla. Los logs llevan el nombre del sitio,
 **nunca** la llave.
 
-Si se quita un sitio de `SITES`, sus archivos **no se borran** (pudo ser un
-error al editar la config). Al arrancar, el log avisa de cada sitio con
-archivos que ya no está configurado.
+Si se quita un sitio de `SITES` (o un buzón de `SITE_MAILBOXES_<SITIO>`), sus
+archivos y mensajes **no se borran** (pudo ser un error al editar la config).
+Al arrancar, el log avisa de cada sitio con archivos y cada buzón con mensajes
+que ya no está configurado.
 
 ## Almacenamiento y cuotas
 
 - Hay un solo bucket. Cada sitio va en su prefijo y las fotos del buzón en
-  `_buzon/<sitio>/<buzon>/…`. Una llave nunca sale de su prefijo.
+  `_buzon/<sitio>/<buzon>/<hilo>/<id>` (ningún sitio puede llamarse `_…`).
+  Una llave nunca sale de su prefijo.
 - Cada subida escribe un objeto **nuevo**, `<sitio>/<ruta>@<versión>`, y nunca
   sobrescribe el que se está sirviendo. Solo cuando MinIO confirma se registra
   en Postgres (con la cuota revisada en la misma transacción), y entonces se
@@ -283,9 +430,10 @@ archivos que ya no está configurado.
 - Un objeto que quedó en MinIO sin fila en Postgres (por una falla entre los
   dos pasos, o porque el pod se apagó antes de borrar una versión vieja) es
   invisible y no cuenta para la cuota. Una limpieza al arrancar y cada 24 h lo
-  borra cuando su versión tiene más de una hora; el log dice cuántos borró. Una
-  clave sin versión no se borra (solo se avisa), y los sitios que salieron de
-  `SITES` no se tocan.
+  borra cuando su versión tiene más de una hora; el log dice cuántos borró. Lo
+  mismo con las fotos del buzón sin fila en Postgres (p. ej. de un envío que
+  falló después de guardarlas). Una clave sin versión no se borra (solo se
+  avisa), y los sitios que salieron de `SITES` no se tocan.
 - Las subidas de hasta 50 MB pasan a MinIO **en streaming** (multipart en
   partes de 5 MB), sin cargarse completas en memoria. Hay un máximo de subidas
   simultáneas y timeouts, para que un cliente lento no acapare el servicio.
@@ -295,8 +443,14 @@ archivos que ya no está configurado.
 ## Límites de velocidad y réplicas
 
 Los límites (subidas por minuto por sitio, llaves malas por IP y, en el buzón,
-mensajes por IP y por hilo) se llevan **en memoria**. Por eso el servicio corre con **una sola
-réplica**: con dos, cada una contaría por su lado.
+mensajes por IP y por hilo) se llevan **en memoria**. Por eso el servicio
+corre con **una sola réplica**: con dos, cada una contaría por su lado (y el
+orden de los `id` del buzón también depende de eso).
+
+La memoria de los límites está acotada: las ventanas vencidas se tiran una vez
+por minuto y nunca hay más de 100 000 contadores por limitador. Si un ataque
+con muchas IPs los llena, una IP nueva recibe 429 hasta que se libere lugar
+(mejor un 429 de más que dejar de contar).
 
 ## Qué necesita en el cluster
 
@@ -317,6 +471,9 @@ Lo prepara quien opera el cluster en `k3s-manifests`, no este repo:
 - Un **Service ClusterIP** (sin NodePort ni LoadBalancer) en el puerto `PORT`,
   y una **ruta del túnel de Cloudflare** por cada host hacia ese Service. Que
   solo se llegue por el túnel es lo que hace confiable `CF-Connecting-IP`.
+- Si algún buzón usa Turnstile: el **secreto** en el Secret del servicio y
+  **salida HTTPS** hacia `challenges.cloudflare.com` (si hay NetworkPolicy de
+  egress).
 - **Recursos**: una réplica, con un límite de memoria de unos cientos de MiB.
 - Sondas: `/healthz` (el proceso vive) y `/readyz` (además, Postgres
   responde). `/readyz` **no** depende de MinIO: con una réplica, un parpadeo de
