@@ -1,0 +1,4 @@
+# Misma versión de Rust en la máquina del dueño, en CI y en la imagen.
+[toolchain]
+channel = "1.98.0"
+components = ["rustfmt", "clippy"]
