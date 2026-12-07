@@ -12,7 +12,8 @@ en el mismo commit.
 
 ## Estado
 
-Etapa 1 (esqueleto) terminada y en revisión; sigue la **2, servir sitios**.
+Etapas 1 (esqueleto) y 2 (servir sitios) terminadas; la 2 está en revisión.
+Sigue la **3, API de subida**.
 Actualiza esta línea al cerrar cada etapa.
 
 ## Forma de trabajo

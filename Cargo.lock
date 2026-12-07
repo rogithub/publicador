@@ -1421,6 +1421,7 @@ dependencies = [
  "futures-util",
  "http-body-util",
  "object_store",
+ "percent-encoding",
  "serde_json",
  "sqlx",
  "thiserror",

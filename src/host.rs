@@ -1,4 +1,26 @@
-use axum::http::{header, HeaderMap, Uri};
+use std::sync::Arc;
+
+use axum::{
+    extract::FromRequestParts,
+    http::{header, request::Parts, HeaderMap, Uri},
+};
+
+use crate::{error::AppError, site::Site, AppState};
+
+/// El sitio al que va la petición, según su `Host`. Si el host no es de ningún
+/// sitio (o no viene), la petición termina en 404.
+pub struct ResolvedSite(pub Arc<Site>);
+
+impl FromRequestParts<AppState> for ResolvedSite {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, AppError> {
+        request_host(&parts.headers, &parts.uri)
+            .and_then(|host| state.config.sites.by_host(&host).cloned())
+            .map(ResolvedSite)
+            .ok_or(AppError::NotFound)
+    }
+}
 
 /// Deja un host comparable con la configuración: sin espacios, sin puerto,
 /// sin punto final y en minúsculas.

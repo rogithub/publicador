@@ -1,0 +1,175 @@
+//! Lo que comparten las pruebas de punta a punta: una config con dos sitios,
+//! la app armada con `MemoryStore` y la siembra directa de archivos (sin pasar
+//! por la API, que llega en la etapa 3).
+
+// Cada archivo de `tests/` compila este módulo por su cuenta y no usa todo.
+#![allow(dead_code)]
+#![allow(clippy::unwrap_used)] // helpers de prueba: un fallo aquí es un fallo de la prueba
+
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::Arc,
+};
+
+use axum::{
+    body::Body,
+    http::{header, HeaderMap, Method, Request, StatusCode},
+    Router,
+};
+use bytes::Bytes;
+use futures_util::{stream, StreamExt};
+use http_body_util::BodyExt;
+use publicador::{
+    app,
+    config::Config,
+    store::{MemoryStore, ObjectKey, Store},
+    usage, AppState,
+};
+use sqlx::PgPool;
+use tower::ServiceExt;
+
+/// Sitio `visor`, con dos hosts.
+pub const HOST: &str = "visor.example.com";
+pub const HOST_ALIAS: &str = "v.example.com";
+/// Sitio `landing`.
+pub const HOST_LANDING: &str = "landing.example.com";
+
+pub fn config() -> Config {
+    let hosts = format!("{HOST},{HOST_ALIAS}");
+    let vars: HashMap<&str, &str> = [
+        ("DATABASE_URL", "postgres://no-se-usa"),
+        ("MINIO_ENDPOINT", "http://no-se-usa:9000"),
+        ("MINIO_BUCKET", "sitios"),
+        ("MINIO_ACCESS_KEY", "publicador"),
+        ("MINIO_SECRET_KEY", "no-se-usa"),
+        ("SITES", "visor,landing"),
+        ("SITE_HOSTS_VISOR", hosts.as_str()),
+        (
+            "SITE_TOKEN_VISOR",
+            "llave-del-sitio-de-al-menos-32-caracteres",
+        ),
+        ("SITE_HOSTS_LANDING", HOST_LANDING),
+        (
+            "SITE_TOKEN_LANDING",
+            "otra-llave-de-sitio-de-al-menos-32-caracteres",
+        ),
+    ]
+    .into_iter()
+    .collect();
+    Config::from_lookup(|k| vars.get(k).map(|v| (*v).to_string())).unwrap()
+}
+
+/// La app con su BD temporal y un `MemoryStore`, con las filas de
+/// `site_usage` creadas como al arrancar.
+pub async fn test_app(pool: PgPool, store: Arc<MemoryStore>) -> Router {
+    let config = config();
+    usage::ensure_sites(&pool, &config.sites.names())
+        .await
+        .unwrap();
+    app(AppState {
+        pool,
+        store,
+        config: Arc::new(config),
+    })
+}
+
+/// Un sha256 de mentira pero estable: en la etapa 2 nadie lo recalcula.
+pub fn fake_sha256(data: &[u8]) -> String {
+    let mut h = DefaultHasher::new();
+    data.hash(&mut h);
+    format!("{:064x}", h.finish())
+}
+
+/// Siembra un archivo publicado: el objeto en el almacenamiento y su fila en
+/// `files`, como lo dejará la API de subida.
+pub async fn seed(
+    pool: &PgPool,
+    store: &MemoryStore,
+    site: &str,
+    path: &str,
+    data: &[u8],
+    content_type: &str,
+) {
+    let key = format!("{site}/{path}@v1");
+    seed_row(pool, site, path, &key, data, content_type).await;
+    let body = Bytes::copy_from_slice(data);
+    store
+        .put(
+            &ObjectKey::new(key).unwrap(),
+            stream::once(async move { Ok(body) }).boxed(),
+        )
+        .await
+        .unwrap();
+}
+
+/// Solo la fila, con la clave que se quiera (para probar incoherencias).
+pub async fn seed_row(
+    pool: &PgPool,
+    site: &str,
+    path: &str,
+    object_key: &str,
+    data: &[u8],
+    content_type: &str,
+) {
+    sqlx::query(
+        "INSERT INTO files (site, path, object_key, size_bytes, sha256, content_type)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(site)
+    .bind(path)
+    .bind(object_key)
+    .bind(i64::try_from(data.len()).unwrap())
+    .bind(fake_sha256(data))
+    .bind(content_type)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+pub struct TestResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+}
+
+impl TestResponse {
+    pub fn header(&self, name: header::HeaderName) -> Option<&str> {
+        self.headers.get(name).map(|v| v.to_str().unwrap())
+    }
+}
+
+/// Una petición con `host` (o sin `Host` si es `None`) y headers extra.
+pub async fn send(
+    app: &Router,
+    method: Method,
+    host: Option<&str>,
+    uri: &str,
+    headers: &[(header::HeaderName, &str)],
+) -> TestResponse {
+    let mut req = Request::builder().method(method).uri(uri);
+    if let Some(host) = host {
+        req = req.header(header::HOST, host);
+    }
+    for (name, value) in headers {
+        req = req.header(name.clone(), *value);
+    }
+    let res = app
+        .clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    TestResponse {
+        status,
+        headers,
+        body,
+    }
+}
+
+/// `GET` al sitio `visor`.
+pub async fn get(app: &Router, uri: &str) -> TestResponse {
+    send(app, Method::GET, Some(HOST), uri, &[]).await
+}

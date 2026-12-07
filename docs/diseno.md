@@ -20,8 +20,11 @@ etapa 1.
 3. **Multipart abortado:** el README pide la regla de lifecycle
    `AbortIncompleteMultipartUpload` (1 día) en el bucket; la pone Rodrigo.
 4. **Sitios que salen de `SITES`:** no se borran; al arrancar se avisa en el log.
-5. **Disponibilidad:** `/readyz` revisa Postgres y MinIO; el README dice que
-   servir depende de Postgres.
+5. **Disponibilidad:** `/readyz` depende solo de Postgres; el README dice que
+   servir depende de Postgres. *(Revisión de la etapa 1: MinIO ya no da 503,
+   porque con una réplica un parpadeo de MinIO sacaría al pod del Service y
+   tumbaría también los `HEAD` y `304`, que no lo tocan. Su estado queda en el
+   log y en el cuerpo de `/readyz`.)*
 
 
 ## 1. Crate de S3: `object_store` 0.14 (feature `aws`)
@@ -217,6 +220,30 @@ directo al cuerpo de la respuesta.
   permite el RFC). Rango imposible → 416. `If-Range` con un ETag distinto → 200
   completo. El costo es bajo, porque `get_opts` ya pide el rango a MinIO.
 
+- **Detalles decididos en la etapa 2** (revisión del plan, 7 dic 2026):
+  - El query string no cuenta para buscar el archivo (`/a2/modelo.bin?v=3` sirve
+    `modelo.bin`); solo se conserva en el `Location` del 308.
+  - El `Location` del 308 es **relativo al host**: la ruta cruda tal como llegó
+    + `/` (+ `?query`), nunca un URL absoluto armado con el `Host`. Como la ruta
+    ya pasó por `SafePath`, empieza con `/` y un segmento no vacío: `//evil.com`,
+    `/\evil.com` y sus variantes con `%` responden 404 (hay prueba contra open
+    redirect). El 308 lleva `Cache-Control: no-store`, porque Cloudflare guarda
+    los redirects y uno guardado taparía un archivo `x` subido después.
+  - Sin `Host`, con `Host` vacío o desconocido → 404 con `no-store`. `/healthz` y
+    `/readyz` no dependen del `Host` (las sondas llegan con la IP del pod).
+  - Otros métodos en el lado público → 405 con `Allow: GET, HEAD`.
+  - Sin `Last-Modified`: basta el ETag. Por eso un `If-Range` con fecha cuenta
+    como distinto (200 completo). `If-None-Match` compara débil (`W/` se ignora);
+    `If-Range`, fuerte.
+  - Un archivo de 0 bytes ignora `Range` (200). El 416 lleva `Content-Range:
+    bytes */<largo>` y `no-store`.
+  - `X-Content-Type-Options: nosniff` en **toda** respuesta (una capa en
+    `lib.rs`), errores incluidos.
+  - Una fila sin su objeto, o con una clave fuera de `<sitio>/`, responde 500
+    (`{"error":"error interno"}`) y queda en el log con el sitio y la ruta: es una
+    incoherencia, no un 404. La revisión del prefijo al leer defiende que una
+    llave nunca salga de su prefijo aunque la BD tuviera una fila mala.
+
 ## 7. `Content-Type` (punto 4 del revisor)
 
 `content_type::resolve(declarado, ruta)`:
@@ -254,6 +281,17 @@ rutas de más de 1024 bytes o más de 32 segmentos, y un primer segmento que
 empiece con `_` o sea `healthz` o `readyz`. `SafePrefix` pide además la `/`
 final.
 
+Precisiones de la etapa 2:
+- La ruta se parte por `/` **antes** de decodificar y cada segmento se decodifica
+  por separado. Así un `%2F` nunca se convierte en separador.
+- Un carácter válido codificado **se acepta** ya decodificado: `/%41.html` es
+  `A.html` y `/%5Fapi` es `_api` (reservado). Como lo que se busca es la ruta
+  decodificada y validada, el 308 puede usar la ruta **cruda**
+  (`/cocinas/%6B3x9` → `/cocinas/%6B3x9/`): solo contiene escapes de caracteres
+  permitidos.
+- Los dotfiles son válidos (`.well-known/x`, `.algo`): solo se prohíben `.` y
+  `..` como segmento. Los sube el dueño del sitio con su llave.
+
 ## 10. Configuración
 
 Igual a la del README. La validación al arrancar revisa:
@@ -274,8 +312,10 @@ contraseña.
   secretos). Pruebas de **contrato de `Store`** en `tests/store_contract.rs`: las
   mismas funciones corren contra `MemoryStore` siempre, y contra `S3Store` si hay
   `TEST_S3_ENDPOINT` (MinIO desechable en podman, opcional; no corre en CI). Con
-  `#[sqlx::test]`: `/healthz`, y `/readyz` 200, o 503 con el almacenamiento
-  caído.
+  `#[sqlx::test]`: `/healthz`, y `/readyz` 200 (también con el almacenamiento
+  caído, avisándolo en el cuerpo), o 503 sin Postgres. Las claves con versión
+  (`sitio/a1/modelo.bin@<uuidv7>`, chica y multipart) también están en el
+  contrato, que se corre contra MinIO al cerrar cada etapa que toque el `Store`.
 - **2:** tabla grande de `path.rs` (incluidas las variantes `%2e%2e`, `%2F`,
   `%5c`, `%00` y `%252e`); `range.rs` y `content_type.rs`. De punta a punta
   (`oneshot` + `MemoryStore`, con los datos sembrados directo en

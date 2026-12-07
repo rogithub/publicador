@@ -4,4 +4,10 @@
 # (`cargo tree -i <crate> --target all` no imprime nada). Solo usamos Postgres.
 # - RUSTSEC-2023-0071: rsa (Marvin attack), de sqlx-mysql.
 # - RUSTSEC-2026-0459: libsqlite3-sys (CVE de SQLite), de sqlx-sqlite.
+#
+# Avisos que se quedan a la vista (no se ignoran) y que el CI no hace fallar:
+# chrono (RUSTSEC-2026-0543) y humantime (RUSTSEC-2026-0542) son
+# "unmaintained", no vulnerabilidades, y llegan por object_store
+# (`cargo tree -i chrono`). Revisados en la etapa 2: no hace falta volver a
+# investigarlos salvo que pasen a ser una vulnerabilidad.
 ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0459"]

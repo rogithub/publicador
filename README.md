@@ -41,7 +41,12 @@ visitante en `CF-Connecting-IP`.
   **404**.
 - `/cocinas/k3x9a2m7qp` (sin la barra final) responde **308** a
   `/cocinas/k3x9a2m7qp/` cuando existe su `index.html`. Así funcionan las rutas
-  relativas del visor (`a2/modelo.json`).
+  relativas del visor (`a2/modelo.json`). El `Location` es solo la ruta (nunca
+  otro host), conserva el query y va con `Cache-Control: no-store`.
+- El query string no cambia qué archivo se sirve: `modelo.bin?v=3` es
+  `modelo.bin`.
+- Un host desconocido, un `Host` vacío o sin `Host` → **404**. Un método que no
+  sea `GET` ni `HEAD` → **405**.
 - **No se puede listar** nada sin llave: solo se abre lo que tiene un link
   exacto. Conviene usar códigos difíciles de adivinar en las rutas.
 - Las rutas peligrosas se rechazan con 404 (ver [Rutas válidas](#rutas-válidas)).
@@ -52,12 +57,14 @@ visitante en `CF-Connecting-IP`.
     no-store`, para que Cloudflare nunca guarde el 404 de un archivo que se
     sube un minuto después.
   - `ETag` (el sha256 del contenido); con `If-None-Match` se responde `304`.
+    No hay `Last-Modified`: el ETag basta.
   - `HEAD` funciona igual que `GET`, pero sin cuerpo.
-  - `X-Content-Type-Options: nosniff` y el `Content-Type` del archivo (ver
+  - `X-Content-Type-Options: nosniff` en toda respuesta y el `Content-Type`
+    del archivo (ver
     [cómo se decide](#content-type)).
   - `Range` con un solo rango (`bytes=a-b`, `a-`, `-n`) → `206`; fuera del
-    archivo → `416`; con varios rangos se manda el archivo completo. Sirve para
-    los `modelo.bin`, que llegan a 10 MB.
+    archivo → `416`; con varios rangos, o con un `If-Range` de otra versión, se
+    manda el archivo completo. Sirve para los `modelo.bin`, que llegan a 10 MB.
 - Los archivos se mandan **en streaming** desde MinIO, sin cargarlos completos
   en memoria.
 - **Servir depende de Postgres:** cada `GET` consulta la tabla de archivos (de
@@ -100,7 +107,12 @@ Cada segmento de la ruta solo puede tener **letras ASCII, números, `.`, `_`,
   (reservados).
 
 La ruta se decodifica una sola vez (`%2e%2e` cuenta como `..`). Si después
-queda un `%`, se rechaza.
+queda un `%`, se rechaza. Un carácter permitido escrito con `%` vale lo mismo
+que sin codificar (`/%41.html` es `/A.html`).
+
+Los nombres que empiezan con punto son válidos (`.well-known/security.txt`,
+`.algo`): solo se prohíben `.` y `..` como segmento completo. Se publican solo
+si el dueño del sitio los sube.
 
 ## API de archivos
 
@@ -282,8 +294,11 @@ Lo prepara quien opera el cluster en `k3s-manifests`, no este repo:
   y una **ruta del túnel de Cloudflare** por cada host hacia ese Service. Que
   solo se llegue por el túnel es lo que hace confiable `CF-Connecting-IP`.
 - **Recursos**: una réplica, con un límite de memoria de unos cientos de MiB.
-- Sondas: `/healthz` (el proceso vive) y `/readyz` (además, Postgres y MinIO
-  responden).
+- Sondas: `/healthz` (el proceso vive) y `/readyz` (además, Postgres
+  responde). `/readyz` **no** depende de MinIO: con una réplica, un parpadeo de
+  MinIO sacaría al pod del Service y dejaría de responder todo, incluso los
+  `HEAD` y `304` que no lo tocan. Si MinIO no responde, `/readyz` sigue en 200
+  con el cuerpo `ok; MinIO no responde` y un aviso en el log.
 
 ## Desarrollo
 
@@ -300,17 +315,18 @@ podman stop publicador-test
 ```
 
 Las pruebas usan el almacenamiento en memoria, así que no necesitan MinIO. El
-contrato del almacenamiento (`tests/store_contract.rs`) también puede correr
-contra un MinIO desechable:
+contrato del almacenamiento (`tests/store_contract.rs`) también corre contra un
+MinIO desechable; **hay que correrlo al cerrar cada etapa que toque el
+`Store`**:
 
 ```bash
-podman run -d --rm --name publicador-minio -p 127.0.0.1:59000:9000 \
-  docker.io/minio/minio server /data
-podman exec publicador-minio sh -c \
+podman run -d --rm --name minio-pruebas -p 127.0.0.1:59000:9000 \
+  docker.io/minio/minio:latest server /data
+podman exec minio-pruebas sh -c \
   'mc alias set l http://127.0.0.1:9000 minioadmin minioadmin && mc mb l/pruebas'
 
 TEST_S3_ENDPOINT=http://127.0.0.1:59000 cargo test --test store_contract
-podman stop publicador-minio
+podman stop minio-pruebas
 ```
 
 (`TEST_S3_BUCKET`, `TEST_S3_ACCESS_KEY` y `TEST_S3_SECRET_KEY` cambian los

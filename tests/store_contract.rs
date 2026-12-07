@@ -98,6 +98,8 @@ async fn contract(store: &dyn Store, base: &str) {
         assert!(missing(store, &k).await, "{name} quedó a medias");
     }
 
+    versioned_keys(store, base).await;
+
     // Listar por carpeta: solo lo de adentro, a cualquier profundidad.
     store
         .put(&key(base, "sitio2/x.txt"), body(b"x"))
@@ -126,6 +128,41 @@ async fn contract(store: &dyn Store, base: &str) {
         assert!(missing(store, k).await);
     }
     assert_eq!(store.list(&key(base, "sitio")).count().await, 0);
+}
+
+/// Claves como las que escribe la API (`<sitio>/<ruta>@<uuidv7>`): el `@` y el
+/// uuid no deben cambiar la clave al ir y volver de S3, ni en una subida chica
+/// ni en una multipart. Dos versiones de la misma ruta son objetos distintos.
+async fn versioned_keys(store: &dyn Store, base: &str) {
+    let chica = key(base, "v/a1/modelo.bin@0193f6a2-6c1e-7b3d-9f2a-4c5d6e7f8a9b");
+    let grande = key(base, "v/a1/modelo.bin@0193f6a3-01aa-7c00-8e11-0123456789ab");
+    let small = pattern(1000);
+    let big = pattern(BIG);
+    store.put(&chica, body(&small)).await.unwrap();
+    store.put(&grande, body(&big)).await.unwrap();
+
+    assert_eq!(read(store, &chica, None).await, small);
+    assert_eq!(read(store, &chica, Some(500..510)).await, small[500..510]);
+    assert_eq!(read(store, &grande, None).await, big);
+    let tail = (BIG - 100) as u64;
+    assert_eq!(
+        read(store, &grande, Some(tail..BIG as u64)).await,
+        big[BIG - 100..]
+    );
+
+    let mut listed: Vec<String> = store
+        .list(&key(base, "v"))
+        .map(|k| k.unwrap().to_string())
+        .collect()
+        .await;
+    listed.sort();
+    assert_eq!(listed, vec![chica.to_string(), grande.to_string()]);
+
+    for k in [&chica, &grande] {
+        store.delete(k).await.unwrap();
+        assert!(missing(store, k).await);
+    }
+    assert_eq!(store.list(&key(base, "v")).count().await, 0);
 }
 
 #[tokio::test]

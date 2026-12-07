@@ -12,6 +12,7 @@ axum = "0.8"
 bytes = "1"
 futures-util = "0.3"
 object_store = { version = "0.14", default-features = false, features = ["aws"] }
+percent-encoding = "2"
 serde_json = "1"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate"] }
 thiserror = "2"
