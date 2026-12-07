@@ -12,13 +12,36 @@ const GENERIC: [&str; 3] = [
     "application/x-www-form-urlencoded",
 ];
 
-/// El tipo declarado en la subida si es específico; si falta o es genérico, el
-/// de la extensión de la ruta.
+/// Más largo que esto no es un tipo de verdad.
+const MAX_LEN: usize = 200;
+
+/// El tipo declarado en la subida si es específico y bien formado; si falta,
+/// es genérico o es basura, el de la extensión de la ruta. Lo que devuelve
+/// siempre sirve como valor de header (si no, el GET respondería 500).
 pub fn resolve(declared: Option<&str>, path: &SafePath) -> String {
-    match declared.map(str::trim).filter(|t| !t.is_empty()) {
-        Some(t) if !is_generic(t) => t.to_string(),
+    match declared.map(str::trim) {
+        Some(t) if is_well_formed(t) && !is_generic(t) => t.to_string(),
         _ => by_extension(path).to_string(),
     }
+}
+
+/// ASCII visible (con espacios), hasta 200 bytes y `tipo/subtipo` con tokens
+/// de HTTP; los parámetros después de `;` solo se revisan como ASCII visible.
+fn is_well_formed(content_type: &str) -> bool {
+    let printable = content_type
+        .bytes()
+        .all(|b| b == b' ' || b.is_ascii_graphic());
+    let Some((kind, subtype)) = essence(content_type).split_once('/') else {
+        return false;
+    };
+    content_type.len() <= MAX_LEN && printable && is_token(kind) && is_token(subtype)
+}
+
+/// `token` de RFC 9110: sin espacios, `/`, `;` ni otros separadores.
+fn is_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
 /// Los HTML nunca se guardan en caché (cada visita ve el último avance).
@@ -105,6 +128,33 @@ mod tests {
         assert_eq!(resolve(None, &path("a/x.desconocida")), OCTET_STREAM);
         assert_eq!(resolve(None, &path("a/sin-extension")), OCTET_STREAM);
         assert_eq!(resolve(None, &path(".well-known/x")), OCTET_STREAM);
+    }
+
+    #[test]
+    fn ignora_tipos_mal_formados() {
+        let long = format!("application/{}", "x".repeat(MAX_LEN));
+        for bad in [
+            "texto",
+            "a/",
+            "/b",
+            "a/b/c",
+            "text/html\u{7}",
+            "text/html\r\nX-Malo: 1",
+            "text/htmlñ",
+            "imagen/pñg",
+            "text /html",
+            long.as_str(),
+        ] {
+            assert_eq!(resolve(Some(bad), &path("a/x.png")), "image/png", "{bad:?}");
+        }
+        // Con parámetros sigue valiendo.
+        assert_eq!(
+            resolve(Some("text/plain; charset=utf-8"), &path("a/x.bin")),
+            "text/plain; charset=utf-8"
+        );
+        let max = format!("application/{}", "x".repeat(MAX_LEN - 12));
+        assert_eq!(max.len(), MAX_LEN);
+        assert_eq!(resolve(Some(&max), &path("a/x.png")), max);
     }
 
     #[test]

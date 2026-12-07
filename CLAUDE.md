@@ -12,8 +12,8 @@ en el mismo commit.
 
 ## Estado
 
-Etapas 1 (esqueleto) y 2 (servir sitios) terminadas; la 2 está en revisión.
-Sigue la **3, API de subida**.
+Etapas 1, 2 y 3 (API de subida) terminadas; la 3 está en revisión. Después,
+Rodrigo despliega y prueba de punta a punta antes de la **4, buzón**.
 Actualiza esta línea al cerrar cada etapa.
 
 ## Forma de trabajo

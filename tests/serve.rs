@@ -316,9 +316,18 @@ async fn rutas_reservadas_y_peligrosas(pool: PgPool) {
     seed(&pool, &store, "visor", "evil.com/index.html", b"x", HTML).await;
     seed(&pool, &store, "visor", "a/b", b"x", BIN).await;
 
+    // `/_api` es de la API: sin llave responde 401 (ver tests/api.rs), nunca
+    // un archivo del sitio.
+    for path in ["/_api", "/_api/archivos", "/_api/x/index.html"] {
+        let res = get(&app, path).await;
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(res.header(header::CACHE_CONTROL), Some("no-store"));
+    }
+    // `/_api/` (solo la barra) no entra en el `nest` de axum: lo atiende el
+    // lado público, que lo rechaza por empezar con `_`.
+    assert_not_found(&get(&app, "/_api/").await, "/_api/");
+
     for path in [
-        "/_api/archivos",
-        "/_api/",
         "/_buzon/x",
         "/healthz/x",
         "/readyz/",

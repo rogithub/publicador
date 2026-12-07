@@ -268,6 +268,39 @@ directo al cuerpo de la respuesta.
   defecto) → `{"archivos":[{ruta,bytes,etag,tipo,fecha}], "siguiente"}`, con
   paginación por ruta.
 - `GET /_api/uso` → `{"usado_bytes","limite_bytes","archivos"}`.
+- **Detalles decididos en la etapa 3** (revisión del plan, 7 dic 2026):
+  - `etag` en el JSON es el sha256 en hex sin comillas; el header `ETag` lo pone
+    entre comillas.
+  - La llave se compara **solo con la del sitio del host**, como `sha256(dada)`
+    contra `sha256(esperada)` en tiempo constante (tampoco filtra el largo). No
+    se recorre la lista de sitios. Un host desconocido da 404 antes de mirar la
+    llave. Todo `/_api/…` pide la llave, aunque la ruta no exista (`/_api/` a
+    secas no entra en el `nest` y lo rechaza el lado público con 404).
+  - **Llaves malas por IP** (`CF-Connecting-IP`, o la del socket):
+    `AUTH_FAILURES_PER_MIN` (30) y luego 429 con `Retry-After`. Se revisa
+    **antes** de comparar, así que una IP bloqueada no gasta sha256 ni llena el
+    log; un acierto no cuenta. Es el mismo `RateLimiter` (ventana fija de 60 s),
+    que tira las ventanas vencidas pasadas 4096 llaves.
+  - Las subidas por minuto cuentan cada `PUT` autenticado con ruta válida, salga
+    bien o mal.
+  - En la API una ruta inválida es **400** (en el lado público, 404). Un `PUT` a
+    una ruta con `/` final y el `PUT`/`DELETE` de la raíz son 400.
+  - El cliente que corta la subida → 400; timeouts → 408. Un `PUT` sin cuerpo
+    crea un archivo de 0 bytes.
+  - **`Content-Type` declarado**: solo se respeta si es ASCII visible, mide hasta
+    200 bytes y tiene forma `tipo/subtipo` con tokens válidos; si no, se deduce
+    por la extensión (sin 400). Así lo guardado siempre sirve como header.
+  - **El objeto viejo** (reemplazo o borrado) se borra `OLD_OBJECT_GRACE_SECS`
+    (30) después del commit, en una tarea aparte, para no cortar una descarga en
+    curso. Si el pod se apaga antes, lo recoge la limpieza.
+  - **Una línea de log por `PUT`** con `site`, `ruta`, `bytes` recibidos, `ms`,
+    `status` y `motivo` si falló.
+  - Toda transacción que escribe empieza con `SELECT … FROM site_usage … FOR
+    UPDATE`: las escrituras de un sitio van en fila y una subida y un borrado no
+    se bloquean entre sí (deadlock).
+  - La `fecha` del listado la formatea Postgres (`to_char`, UTC), sin `chrono`.
+  - Limpieza: una clave sin `@<uuidv7>` legible no se borra (se avisa en el
+    log). Solo se barren los sitios configurados.
 - 429 con `Retry-After`. Solo el `PUT` cuenta para las subidas por minuto.
 
 ## 9. Rutas seguras (`path.rs`)

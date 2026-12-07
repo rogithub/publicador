@@ -13,16 +13,21 @@ bytes = "1"
 futures-util = "0.3"
 object_store = { version = "0.14", default-features = false, features = ["aws"] }
 percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 tower-http = { version = "0.6", features = ["trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1", features = ["v7"] }
 
 [dev-dependencies]
 http-body-util = "0.1"
+# Reloj pausado en las pruebas de timeouts (`#[tokio::test(start_paused = true)]`).
+tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 
 [lints.rust]

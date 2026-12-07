@@ -35,9 +35,17 @@ pub const HOST_ALIAS: &str = "v.example.com";
 /// Sitio `landing`.
 pub const HOST_LANDING: &str = "landing.example.com";
 
+pub const TOKEN_VISOR: &str = "llave-del-sitio-de-al-menos-32-caracteres";
+pub const TOKEN_LANDING: &str = "otra-llave-de-sitio-de-al-menos-32-caracteres";
+
 pub fn config() -> Config {
+    config_with(&[])
+}
+
+/// La config base con algunas variables cambiadas o agregadas.
+pub fn config_with(extra: &[(&str, &str)]) -> Config {
     let hosts = format!("{HOST},{HOST_ALIAS}");
-    let vars: HashMap<&str, &str> = [
+    let mut vars: HashMap<&str, &str> = [
         ("DATABASE_URL", "postgres://no-se-usa"),
         ("MINIO_ENDPOINT", "http://no-se-usa:9000"),
         ("MINIO_BUCKET", "sitios"),
@@ -45,33 +53,27 @@ pub fn config() -> Config {
         ("MINIO_SECRET_KEY", "no-se-usa"),
         ("SITES", "visor,landing"),
         ("SITE_HOSTS_VISOR", hosts.as_str()),
-        (
-            "SITE_TOKEN_VISOR",
-            "llave-del-sitio-de-al-menos-32-caracteres",
-        ),
+        ("SITE_TOKEN_VISOR", TOKEN_VISOR),
         ("SITE_HOSTS_LANDING", HOST_LANDING),
-        (
-            "SITE_TOKEN_LANDING",
-            "otra-llave-de-sitio-de-al-menos-32-caracteres",
-        ),
+        ("SITE_TOKEN_LANDING", TOKEN_LANDING),
     ]
     .into_iter()
     .collect();
+    vars.extend(extra.iter().copied());
     Config::from_lookup(|k| vars.get(k).map(|v| (*v).to_string())).unwrap()
 }
 
 /// La app con su BD temporal y un `MemoryStore`, con las filas de
 /// `site_usage` creadas como al arrancar.
 pub async fn test_app(pool: PgPool, store: Arc<MemoryStore>) -> Router {
-    let config = config();
+    test_app_with(pool, store, config()).await
+}
+
+pub async fn test_app_with(pool: PgPool, store: Arc<MemoryStore>, config: Config) -> Router {
     usage::ensure_sites(&pool, &config.sites.names())
         .await
         .unwrap();
-    app(AppState {
-        pool,
-        store,
-        config: Arc::new(config),
-    })
+    app(AppState::new(pool, store, config))
 }
 
 /// Un sha256 de mentira pero estable: en la etapa 2 nadie lo recalcula.
@@ -137,6 +139,10 @@ impl TestResponse {
     pub fn header(&self, name: header::HeaderName) -> Option<&str> {
         self.headers.get(name).map(|v| v.to_str().unwrap())
     }
+
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::from_slice(&self.body).unwrap()
+    }
 }
 
 /// Una petición con `host` (o sin `Host` si es `None`) y headers extra.
@@ -147,6 +153,18 @@ pub async fn send(
     uri: &str,
     headers: &[(header::HeaderName, &str)],
 ) -> TestResponse {
+    send_body(app, method, host, uri, headers, Body::empty()).await
+}
+
+/// Como [`send`], con cuerpo.
+pub async fn send_body(
+    app: &Router,
+    method: Method,
+    host: Option<&str>,
+    uri: &str,
+    headers: &[(header::HeaderName, &str)],
+    body: Body,
+) -> TestResponse {
     let mut req = Request::builder().method(method).uri(uri);
     if let Some(host) = host {
         req = req.header(header::HOST, host);
@@ -154,11 +172,12 @@ pub async fn send(
     for (name, value) in headers {
         req = req.header(name.clone(), *value);
     }
-    let res = app
-        .clone()
-        .oneshot(req.body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    request(app, req.body(body).unwrap()).await
+}
+
+/// Manda una petición ya armada y junta la respuesta.
+pub async fn request(app: &Router, req: Request<Body>) -> TestResponse {
+    let res = app.clone().oneshot(req).await.unwrap();
     let status = res.status();
     let headers = res.headers().clone();
     let body = res.into_body().collect().await.unwrap().to_bytes();

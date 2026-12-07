@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use anyhow::{bail, Context};
 
 use crate::{
@@ -7,6 +9,7 @@ use crate::{
 
 const MIN_TOKEN_LEN: usize = 32;
 const DEFAULT_REGION: &str = "us-east-1";
+const BYTES_PER_MB: u64 = 1024 * 1024;
 
 /// Configuración desde variables de entorno (ver README). Si algo falta o está
 /// mal, el servicio no arranca. El `Debug` es seguro: los secretos son
@@ -18,6 +21,57 @@ pub struct Config {
     pub port: u16,
     pub minio: MinioConfig,
     pub sites: Sites,
+    pub uploads: UploadConfig,
+    /// Intentos con llave mala por minuto y por IP antes de responder 429.
+    pub auth_failures_per_min: u32,
+}
+
+/// Límites de las subidas: acotan la memoria y que un cliente lento no acapare
+/// el servicio.
+#[derive(Debug, Clone)]
+pub struct UploadConfig {
+    pub max_file_bytes: u64,
+    /// Subidas a la vez en todo el servicio (cada una usa ~15 MB de buffers).
+    pub max_concurrent: usize,
+    /// Espera máxima por un lugar; después, 503.
+    pub queue_wait: Duration,
+    /// Se corta la subida que pasa este tiempo sin mandar bytes.
+    pub idle_timeout: Duration,
+    /// Tiempo máximo de una subida completa.
+    pub total_timeout: Duration,
+    /// Espera antes de borrar un objeto reemplazado o borrado, para no cortar
+    /// a quien lo está descargando en ese momento. Puede ser 0.
+    pub old_object_grace: Duration,
+}
+
+impl UploadConfig {
+    fn from_lookup(get: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let positive = |name: &str, default: u64| -> anyhow::Result<u64> {
+            let value: u64 = parse_or(get, name, default)?;
+            if value == 0 {
+                bail!("{name} debe ser mayor que 0");
+            }
+            Ok(value)
+        };
+        let max_file_bytes = positive("MAX_FILE_MB", 50)?
+            .checked_mul(BYTES_PER_MB)
+            .context("MAX_FILE_MB inválido")?;
+        let max_concurrent = usize::try_from(positive("MAX_CONCURRENT_UPLOADS", 4)?)
+            .context("MAX_CONCURRENT_UPLOADS inválido")?;
+        let idle = positive("UPLOAD_IDLE_TIMEOUT_SECS", 30)?;
+        let total = positive("UPLOAD_TOTAL_TIMEOUT_SECS", 600)?;
+        if idle > total {
+            bail!("UPLOAD_IDLE_TIMEOUT_SECS no puede ser mayor que UPLOAD_TOTAL_TIMEOUT_SECS");
+        }
+        Ok(Self {
+            max_file_bytes,
+            max_concurrent,
+            queue_wait: Duration::from_secs(positive("UPLOAD_QUEUE_WAIT_SECS", 5)?),
+            idle_timeout: Duration::from_secs(idle),
+            total_timeout: Duration::from_secs(total),
+            old_object_grace: Duration::from_secs(parse_or(get, "OLD_OBJECT_GRACE_SECS", 30)?),
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -57,12 +111,19 @@ impl Config {
         };
 
         let sites = parse_sites(&get, MIN_TOKEN_LEN)?;
+        let uploads = UploadConfig::from_lookup(&get)?;
+        let auth_failures_per_min: u32 = parse_or(&get, "AUTH_FAILURES_PER_MIN", 30)?;
+        if auth_failures_per_min == 0 {
+            bail!("AUTH_FAILURES_PER_MIN debe ser mayor que 0");
+        }
 
         Ok(Self {
             database_url,
             port,
             minio,
             sites,
+            uploads,
+            auth_failures_per_min,
         })
     }
 }
@@ -134,6 +195,21 @@ mod tests {
         assert_eq!(config.port, 3000);
         assert_eq!(config.minio.region, "us-east-1");
         assert_eq!(config.sites.names(), vec!["visor"]);
+        let u = &config.uploads;
+        assert_eq!(u.max_file_bytes, 50 * 1024 * 1024);
+        assert_eq!(u.max_concurrent, 4);
+        assert_eq!(u.queue_wait, Duration::from_secs(5));
+        assert_eq!(u.idle_timeout, Duration::from_secs(30));
+        assert_eq!(u.total_timeout, Duration::from_secs(600));
+        assert_eq!(u.old_object_grace, Duration::from_secs(30));
+        assert_eq!(config.auth_failures_per_min, 30);
+    }
+
+    #[test]
+    fn la_espera_del_objeto_viejo_puede_ser_cero() {
+        let mut v = vars();
+        v.insert("OLD_OBJECT_GRACE_SECS".into(), "0".into());
+        assert_eq!(load(&v).unwrap().uploads.old_object_grace, Duration::ZERO);
     }
 
     #[test]
@@ -161,6 +237,16 @@ mod tests {
             ("MINIO_ENDPOINT", "minio:9000"),
             ("MINIO_BUCKET", "Sitios"),
             ("MINIO_BUCKET", "s"),
+            ("MAX_FILE_MB", "0"),
+            ("MAX_FILE_MB", "-1"),
+            ("MAX_FILE_MB", "99999999999999999"),
+            ("MAX_CONCURRENT_UPLOADS", "0"),
+            ("UPLOAD_QUEUE_WAIT_SECS", "0"),
+            ("UPLOAD_IDLE_TIMEOUT_SECS", "0"),
+            ("UPLOAD_IDLE_TIMEOUT_SECS", "601"),
+            ("UPLOAD_TOTAL_TIMEOUT_SECS", "0"),
+            ("OLD_OBJECT_GRACE_SECS", "-1"),
+            ("AUTH_FAILURES_PER_MIN", "0"),
         ] {
             let mut v = vars();
             v.insert(name.to_string(), value.to_string());

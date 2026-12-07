@@ -34,6 +34,8 @@ pub enum PathError {
     TooLong,
     #[error("ruta reservada")]
     Reserved,
+    #[error("una carpeta debe terminar en '/'")]
+    NotFolder,
 }
 
 impl SafePath {
@@ -89,6 +91,59 @@ impl SafePath {
             return Err(PathError::TooLong);
         }
         Ok(Self(path))
+    }
+}
+
+/// Una carpeta del sitio (`cocinas/k3x9/`), o la raíz. Se usa para listar y
+/// borrar por prefijo.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SafePrefix(Option<SafePath>);
+
+impl SafePrefix {
+    /// Todo el sitio. Solo para listar: borrar la raíz no se permite.
+    pub fn root() -> Self {
+        Self(None)
+    }
+
+    /// Una carpeta tal como llega en la URL: termina en `/`.
+    pub fn from_encoded(raw: &str) -> Result<Self, PathError> {
+        let dir = raw.strip_suffix('/').ok_or(PathError::NotFolder)?;
+        SafePath::from_encoded(dir).map(|p| Self(Some(p)))
+    }
+
+    /// Una carpeta ya decodificada (de un parámetro de query); vacío es la
+    /// raíz.
+    pub fn new(prefix: &str) -> Result<Self, PathError> {
+        if prefix.is_empty() {
+            return Ok(Self::root());
+        }
+        let dir = prefix.strip_suffix('/').ok_or(PathError::NotFolder)?;
+        SafePath::new(dir).map(|p| Self(Some(p)))
+    }
+
+    pub fn is_root(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// `cocinas/k3x9/`, o vacío para la raíz.
+    pub fn as_string(&self) -> String {
+        self.0
+            .as_ref()
+            .map_or_else(String::new, |p| format!("{p}/"))
+    }
+
+    /// El primer texto que ya no está dentro de la carpeta, en orden de bytes
+    /// (`COLLATE "C"`): la `/` final cambiada por `0`, el byte siguiente. Así
+    /// `path >= prefijo AND path < fin` es un rango de la llave primaria, y
+    /// `cocinas/a/` no incluye `cocinas/ab/`. `None` para la raíz.
+    pub fn range_end(&self) -> Option<String> {
+        self.0.as_ref().map(|p| format!("{p}0"))
+    }
+}
+
+impl fmt::Debug for SafePrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SafePrefix({})", self.as_string())
     }
 }
 
@@ -234,6 +289,62 @@ mod tests {
         );
         let many = vec!["a"; MAX_SEGMENTS + 1].join("/");
         assert_eq!(SafePath::from_encoded(&many), Err(PathError::TooLong));
+    }
+
+    #[test]
+    fn carpetas() {
+        let p = SafePrefix::from_encoded("cocinas/k3x9/").unwrap();
+        assert_eq!(p.as_string(), "cocinas/k3x9/");
+        assert_eq!(p.range_end().as_deref(), Some("cocinas/k3x90"));
+        assert!(!p.is_root());
+        assert_eq!(
+            SafePrefix::from_encoded("cocinas/%6B3x9/")
+                .unwrap()
+                .as_string(),
+            "cocinas/k3x9/"
+        );
+
+        let root = SafePrefix::new("").unwrap();
+        assert!(root.is_root());
+        assert_eq!(root.as_string(), "");
+        assert_eq!(root.range_end(), None);
+        assert_eq!(SafePrefix::new("t/").unwrap().as_string(), "t/");
+
+        for (raw, err) in [
+            ("", PathError::NotFolder),
+            ("cocinas", PathError::NotFolder),
+            ("/", PathError::Empty),
+            ("a//", PathError::BadSegment),
+            ("../", PathError::BadSegment),
+            ("%2e%2e/", PathError::BadSegment),
+            ("_api/", PathError::Reserved),
+        ] {
+            assert_eq!(SafePrefix::from_encoded(raw), Err(err), "{raw:?}");
+        }
+        assert_eq!(SafePrefix::new("a"), Err(PathError::NotFolder));
+        assert_eq!(SafePrefix::new("a/../"), Err(PathError::BadSegment));
+        assert_eq!(SafePrefix::new("/"), Err(PathError::Empty));
+    }
+
+    #[test]
+    fn el_rango_de_la_carpeta_es_exacto() {
+        // Lo que Postgres compara con COLLATE "C" es el orden de bytes, igual
+        // que `str` en Rust.
+        let p = SafePrefix::new("cocinas/a/").unwrap();
+        let (start, end) = (p.as_string(), p.range_end().unwrap());
+        let inside = |s: &str| s >= start.as_str() && s < end.as_str();
+        for yes in ["cocinas/a/x", "cocinas/a/~", "cocinas/a/b/c", "cocinas/a/."] {
+            assert!(inside(yes), "{yes}");
+        }
+        for no in [
+            "cocinas/a",
+            "cocinas/ab/x",
+            "cocinas/a-b/x",
+            "cocinas/a.b",
+            "cocinas/a0",
+        ] {
+            assert!(!inside(no), "{no}");
+        }
     }
 
     #[test]

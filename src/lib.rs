@@ -5,17 +5,23 @@
 //! Los archivos viven en MinIO (detrás del trait [`store::Store`]) y los
 //! metadatos y las cuotas en Postgres, que es lo que decide qué se sirve.
 
+pub mod api;
+pub mod auth;
 pub mod config;
 pub mod content_type;
 pub mod error;
 pub mod files;
 pub mod host;
 pub mod path;
+pub mod quota;
 pub mod range;
+pub mod ratelimit;
 pub mod secret;
 pub mod serve;
 pub mod site;
 pub mod store;
+pub mod sweep;
+pub mod upload;
 pub mod usage;
 
 use std::{sync::Arc, time::Duration};
@@ -31,7 +37,7 @@ use axum::{
 use sqlx::PgPool;
 use tower_http::trace::TraceLayer;
 
-use crate::{config::Config, store::Store};
+use crate::{config::Config, ratelimit::RateLimiter, store::Store, upload::UploadSlots};
 
 /// Tiempo máximo de cada revisión de `/readyz`.
 const READY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -41,12 +47,38 @@ pub struct AppState {
     pub pool: PgPool,
     pub store: Arc<dyn Store>,
     pub config: Arc<Config>,
+    /// Subidas por minuto por sitio y llaves malas por minuto por IP.
+    pub limiter: Arc<RateLimiter>,
+    /// Lugares para subir en todo el servicio.
+    pub uploads: Arc<UploadSlots>,
+}
+
+impl AppState {
+    pub fn new(pool: PgPool, store: Arc<dyn Store>, config: Config) -> Self {
+        let uploads = UploadSlots::new(config.uploads.max_concurrent, config.uploads.queue_wait);
+        Self {
+            pool,
+            store,
+            config: Arc::new(config),
+            limiter: Arc::new(RateLimiter::new()),
+            uploads: Arc::new(uploads),
+        }
+    }
 }
 
 pub fn app(state: AppState) -> Router {
+    // La API pide la llave en todo `/_api`, también en rutas que no existen,
+    // para no revelar cuáles hay. Nada de ahí se guarda en caché.
+    let api = api::router()
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_site_key,
+        ))
+        .layer(middleware::map_response(no_store_response));
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .nest("/_api", api)
         // Todo lo demás es de los sitios (el `Host` decide cuál).
         .fallback(serve::site_file)
         .layer(middleware::map_response(nosniff))
@@ -105,6 +137,12 @@ async fn nosniff(mut res: Response) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    res
+}
+
+async fn no_store_response(mut res: Response) -> Response {
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
 }
 

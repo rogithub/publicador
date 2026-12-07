@@ -15,9 +15,9 @@ aviso al celular por ntfy.
 | Etapa | Qué | Estado |
 |-------|-----|--------|
 | 0 | Plan | ✅ |
-| 1 | Esqueleto: config, salud, migraciones, almacenamiento, CI | 🔍 en revisión |
-| 2 | Servir sitios (solo lectura) | ⏳ |
-| 3 | API de subida (aquí ya sirve para el visor de cocinas) | ⏳ |
+| 1 | Esqueleto: config, salud, migraciones, almacenamiento, CI | ✅ |
+| 2 | Servir sitios (solo lectura) | ✅ |
+| 3 | API de subida (aquí ya sirve para el visor de cocinas) | 🔍 en revisión |
 | 4 | Buzón: recibir y leer | ⏳ |
 | 5 | Avisos por ntfy y limpieza de hilos viejos | ⏳ |
 
@@ -122,16 +122,34 @@ propio sitio; la de otro sitio responde 401.
 
 | Método y ruta | Qué hace |
 |---|---|
-| `PUT /_api/archivos/{ruta}` | Sube o reemplaza un archivo. El cuerpo es el archivo tal cual. Responde `201` (también al reemplazar) con `ruta`, `bytes`, `etag` y `tipo`. |
+| `PUT /_api/archivos/{ruta}` | Sube o reemplaza un archivo. El cuerpo es el archivo tal cual (con o sin `Content-Length`). Responde `201` (también al reemplazar) con `ruta`, `bytes`, `etag` y `tipo`. |
 | `DELETE /_api/archivos/{ruta}` | Borra un archivo: `204`, o `404` si no existe. |
 | `DELETE /_api/archivos/{carpeta}/` | Borra una carpeta completa y responde `{"borrados": n}`. La raíz no se puede borrar así. |
-| `GET /_api/archivos?prefijo={carpeta}/&despues={ruta}&limite={n}` | Lista archivos por orden de ruta (`limite` ≤ 1000, 200 por defecto). Si hay más, `siguiente` trae la ruta desde la cual seguir. |
+| `GET /_api/archivos?prefijo={carpeta}/&despues={ruta}&limite={n}` | Lista archivos por orden de ruta (`limite` de 1 a 1000, 200 por defecto; sin `prefijo`, todo el sitio). Cada uno trae `ruta`, `bytes`, `etag`, `tipo` y `fecha` (UTC). Si hay más, `siguiente` trae la ruta para pasar en `despues`; si no, `null`. |
 | `GET /_api/uso` | `usado_bytes`, `limite_bytes` y `archivos`. |
 
-Errores, siempre como `{"error": "mensaje"}`: `400` ruta inválida, `401`
-llave inválida, `413` archivo de más de 50 MB, `429` demasiadas subidas
-(trae `Retry-After`), `503` el servidor está ocupado con otras subidas (trae
-`Retry-After`), `507` sin espacio.
+- **`etag`** es el sha256 del contenido en hex. Al servir, el header `ETag` es
+  ese mismo valor entre comillas.
+- Toda respuesta de `/_api/` lleva `Cache-Control: no-store`.
+- Un host desconocido responde `404` antes de mirar la llave. Cualquier otra
+  ruta bajo `/_api/` pide la llave primero, aunque no exista.
+
+Errores, siempre como `{"error": "mensaje"}`:
+
+| Status | Cuándo |
+|---|---|
+| `400` | Ruta, prefijo o parámetro inválido; o el cliente cortó la subida |
+| `401` | Llave ausente o inválida (trae `WWW-Authenticate: Bearer`) |
+| `408` | La subida pasó `UPLOAD_IDLE_TIMEOUT_SECS` sin mandar datos, o pasó de `UPLOAD_TOTAL_TIMEOUT_SECS` |
+| `413` | Archivo de más de `MAX_FILE_MB`; por `Content-Length` se rechaza sin leer el cuerpo |
+| `429` | Demasiadas subidas por minuto del sitio, o demasiadas llaves malas desde la misma IP (trae `Retry-After`) |
+| `503` | El servidor está ocupado con otras subidas (trae `Retry-After`) |
+| `507` | Sin espacio: el archivo no cabe en la cuota del sitio |
+
+Cada `PUT` deja una línea en el log (`subida` o `subida fallida`) con el sitio,
+la ruta, los bytes recibidos, la duración en ms, el status y, si falló, el
+`motivo`: `tamaño`, `cuota`, `timeout`, `cliente`, `ocupado`, `velocidad`,
+`almacenamiento`, `bd` o `ruta`. Nunca la llave.
 
 ### `Content-Type`
 
@@ -230,11 +248,13 @@ cambios ya aceptados:
 | `SITE_TOKEN_<SITIO>` | sí, uno por sitio | | Su llave Bearer: mínimo 32 caracteres y distinta a la de los demás |
 | `SITE_QUOTA_MB_<SITIO>` | no | `5120` | Espacio máximo del sitio (1 MB = 1 048 576 bytes) |
 | `SITE_UPLOADS_PER_MIN_<SITIO>` | no | `300` | Subidas por minuto con esa llave |
-| `MAX_FILE_MB` | no | `50` | Tamaño máximo por archivo *(etapa 3)* |
-| `MAX_CONCURRENT_UPLOADS` | no | `4` | Subidas a la vez en todo el servicio; acota la memoria *(etapa 3)* |
-| `UPLOAD_QUEUE_WAIT_SECS` | no | `5` | Espera máxima por un lugar para subir; después, 503 *(etapa 3)* |
-| `UPLOAD_IDLE_TIMEOUT_SECS` | no | `30` | Se corta una subida que pasa este tiempo sin mandar bytes *(etapa 3)* |
-| `UPLOAD_TOTAL_TIMEOUT_SECS` | no | `600` | Tiempo máximo de una subida completa *(etapa 3)* |
+| `MAX_FILE_MB` | no | `50` | Tamaño máximo por archivo |
+| `MAX_CONCURRENT_UPLOADS` | no | `4` | Subidas a la vez en todo el servicio; acota la memoria |
+| `UPLOAD_QUEUE_WAIT_SECS` | no | `5` | Espera máxima por un lugar para subir; después, 503 |
+| `UPLOAD_IDLE_TIMEOUT_SECS` | no | `30` | Se corta una subida que pasa este tiempo sin mandar bytes |
+| `UPLOAD_TOTAL_TIMEOUT_SECS` | no | `600` | Tiempo máximo de una subida completa |
+| `OLD_OBJECT_GRACE_SECS` | no | `30` | Espera antes de borrar en MinIO un archivo reemplazado o borrado, para no cortar a quien lo descarga en ese momento (`0`: en el acto) |
+| `AUTH_FAILURES_PER_MIN` | no | `30` | Llaves malas por minuto desde una IP (`CF-Connecting-IP`, o la del socket) antes de responder 429 |
 | `PORT` | no | `3000` | Único puerto (sitios, API y salud) |
 | `RUST_LOG` | no | `info` | |
 
@@ -255,13 +275,17 @@ archivos que ya no está configurado.
 - Cada subida escribe un objeto **nuevo**, `<sitio>/<ruta>@<versión>`, y nunca
   sobrescribe el que se está sirviendo. Solo cuando MinIO confirma se registra
   en Postgres (con la cuota revisada en la misma transacción), y entonces se
-  borra la versión vieja. Si algo falla a la mitad, se sigue sirviendo el
+  borra la versión vieja (`OLD_OBJECT_GRACE_SECS` después, para no cortar una
+  descarga en curso). Si algo falla a la mitad, se sigue sirviendo el
   archivo anterior completo y el uso no cambia.
 - El uso por sitio se lleva en Postgres, así que no hace falta listar MinIO en
   cada petición. Reemplazar un archivo descuenta el tamaño viejo.
 - Un objeto que quedó en MinIO sin fila en Postgres (por una falla entre los
-  dos pasos) es invisible y no cuenta para la cuota. Una limpieza diaria lo
-  borra cuando tiene más de una hora.
+  dos pasos, o porque el pod se apagó antes de borrar una versión vieja) es
+  invisible y no cuenta para la cuota. Una limpieza al arrancar y cada 24 h lo
+  borra cuando su versión tiene más de una hora; el log dice cuántos borró. Una
+  clave sin versión no se borra (solo se avisa), y los sitios que salieron de
+  `SITES` no se tocan.
 - Las subidas de hasta 50 MB pasan a MinIO **en streaming** (multipart en
   partes de 5 MB), sin cargarse completas en memoria. Hay un máximo de subidas
   simultáneas y timeouts, para que un cliente lento no acapare el servicio.
@@ -270,8 +294,8 @@ archivos que ya no está configurado.
 
 ## Límites de velocidad y réplicas
 
-Los límites (subidas por minuto por llave y, en el buzón, mensajes por IP y por
-hilo) se llevan **en memoria**. Por eso el servicio corre con **una sola
+Los límites (subidas por minuto por sitio, llaves malas por IP y, en el buzón,
+mensajes por IP y por hilo) se llevan **en memoria**. Por eso el servicio corre con **una sola
 réplica**: con dos, cada una contaría por su lado.
 
 ## Qué necesita en el cluster

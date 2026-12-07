@@ -1,7 +1,7 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::Context;
-use publicador::{app, config::Config, store::S3Store, usage, AppState};
+use publicador::{app, config::Config, store::S3Store, sweep, usage, AppState};
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -50,13 +50,14 @@ async fn main() -> anyhow::Result<()> {
         "escuchando"
     );
 
-    let state = AppState {
-        pool,
-        store: Arc::new(store),
-        config: Arc::new(config),
-    };
+    let state = AppState::new(pool, Arc::new(store), config);
+    sweep::spawn(state.pool.clone(), Arc::clone(&state.store), names);
+
     let listener = TcpListener::bind(addr).await?;
-    axum::serve(listener, app(state))
+    // La IP del socket es el respaldo de `CF-Connecting-IP` para el límite de
+    // llaves malas.
+    let app = app(state).into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
