@@ -37,6 +37,11 @@ impl Site {
     pub fn mailbox(&self, name: &str) -> Option<&Mailbox> {
         self.mailboxes.iter().find(|m| m.name == name)
     }
+
+    /// El prefijo de sus archivos en el bucket: `<sitio>/`.
+    pub fn key_prefix(&self) -> String {
+        format!("{}/", self.name)
+    }
 }
 
 /// Los sitios configurados, con búsqueda por host.

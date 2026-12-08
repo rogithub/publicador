@@ -70,7 +70,7 @@ usan.
 | Módulo | Responsabilidad |
 |---|---|
 | `main.rs` | logs JSON, config, pool, migraciones, `S3Store`, tareas de fondo, `serve` y apagado (como `urlshortener`) |
-| `lib.rs` | `AppState { pool, store, config, limiter, uploads, mailbox_limiter, mailbox_slots, verifier }` y `app(state) -> Router` |
+| `lib.rs` | `AppState { pool, store, config, limiter, uploads, mailbox_limiter, mailbox_slots, verifier, notices }` y `app(state) -> Router` |
 | `config.rs` | `Config::from_lookup`, falla al arrancar. Sin `Debug` (o con `Debug` que oculta) |
 | `secret.rs` | `Secret`: llaves, contraseña de MinIO y `DATABASE_URL`; su `Debug` imprime `***` y no tiene `Display` |
 | `site.rs` | `Site` (la llave es un `Secret`), `parse_sites`, `Sites` (host → `Arc<Site>`) |
@@ -88,14 +88,12 @@ usan.
 | `api.rs` | handlers delgados de `/_api/archivos` y `/_api/uso` |
 | `ratelimit.rs` | ventana fija en memoria por llave, con poda por minuto y techo de llaves |
 | `ip.rs` | la IP real (`CF-Connecting-IP` o el socket) y su llave para los límites (IPv6 por `/64`) |
-| `objects.rs` | `delete_later`: borrar objetos sin fila, con la espera de `OLD_OBJECT_GRACE_SECS` |
-| `mailbox/{mod,config,db,magic,submit,read}.rs` | buzón: hilo y validación de texto; config por buzón; Postgres; bytes mágicos; envío público; lectura con llave |
+| `objects.rs` | `delete_later`: borrar objetos sin fila, con la espera de `OLD_OBJECT_GRACE_SECS`, solo dentro del prefijo que se le da |
+| `mailbox/{mod,config,db,magic,submit,read,retention}.rs` | buzón: hilo y validación de texto; config por buzón; Postgres; bytes mágicos; envío público; lectura con llave; retención de hilos |
+| `notify.rs` | trait `Notifier` (`NtfyNotifier` y `FakeNotifier`), `payload` y `Dispatcher` (tarea aparte, reintentos, tope de pendientes) |
 | `turnstile.rs` | trait `Verifier` con `CloudflareVerifier` y `FakeVerifier` |
 | `sweep.rs` | limpieza de objetos huérfanos |
 | `error.rs` | `AppError` → `{"error"}` con status, en un solo lugar |
-
-Etapa 5: `notify.rs` (trait `Notifier`: ntfy y uno falso) y la retención de
-hilos.
 
 **Sin trait de reloj**: las funciones que dependen del tiempo reciben `now` como
 parámetro, como `Client::resolve_expiry` en `urlshortener/src/client.rs`.
@@ -381,6 +379,42 @@ mensajes por buzón, cuota que cuenta también el texto, `Origin`, memoria del
   semáforo (`MAILBOX_MAX_CONCURRENT`), para que un ataque al formulario
   público no afecte a la API de subida.
 
+## 8c. Avisos y retención (etapa 5)
+
+Plan aprobado el 8 dic 2026.
+
+- **Aviso** (`notify.rs`):
+  - **Ntfy directo**, con `POST` del JSON de publicación a la raíz de
+    `NTFY_URL` y `Authorization: Bearer`. Se descartó publicar en NATS
+    (`avisos.<tema>` → `nats-ntfy`): agregaba `async-nats` y un usuario, y
+    `PROMPT.md` pide ntfy directo.
+  - La única entrada es `Notice { site, mailbox, thread, photos }`: por su
+    tipo, el aviso no puede llevar texto, nombre, datos ni IP.
+  - Sale en la rama del 201 de `submit.rs`, después del commit, con
+    `Dispatcher::dispatch`. Ese método lanza una tarea y vuelve de inmediato:
+    el envío nunca espera a ntfy ni falla por él.
+  - **Reintentos:** 3 intentos (0, 5 y 30 s), solo para `Retry` (red, 429,
+    5xx). Un 4xx es `Fatal` y no se reintenta.
+  - Un semáforo con `try_acquire` acota los avisos pendientes a 32; el resto
+    se tira con aviso en el log.
+- **Config del aviso:**
+  - `NTFY_URL` y `NTFY_TOKEN` (`Secret`) van juntas, y son obligatorias si
+    algún buzón tiene `…_NTFY_TOPIC`.
+  - La URL no puede llevar `@`: una credencial ahí podría salir en un error.
+    Además, el error de reqwest se imprime con `without_url()`.
+  - El tema sigue la regla de ntfy, `[A-Za-z0-9_-]{1,64}`.
+- **Retención** (`mailbox/retention.rs`):
+  - `…_RETENTION_DAYS` por buzón, 183 por defecto. Corre al arrancar y cada
+    24 h, sobre los buzones configurados.
+  - Busca los hilos con `max(created_at) < corte` sin bloquear. El corte va
+    a Postgres como segundos Unix (`to_timestamp`), así no hace falta
+    `chrono`. El `now` se inyecta.
+  - Borra cada hilo con `Target::StaleThread` de `db::delete`: con la fila
+    de `mailbox_usage` bloqueada, vuelve a exigir que el hilo no tenga
+    mensajes desde el corte. Un mensaje que llega en medio salva al hilo.
+  - Descuenta el uso como el borrado por API. Las fotos van a `delete_later`.
+- **Sin migración ni crates nuevos.**
+
 ## 9. Rutas seguras (`path.rs`)
 
 Se decodifica **una vez** con `%` (los `%2F` y `%5C` decodificados quedan dentro
@@ -451,7 +485,20 @@ contraseña.
   llave de otro sitio, paginación y filtros, `leidos`, borrar mensaje e hilo, y
   limpieza de fotos huérfanas. Unitarias: bytes mágicos, hilo, texto, nombre,
   datos, config, `siteverify`, `Origin` y la poda del `RateLimiter`.
-- **5:** ntfy caído sin perder el mensaje y retención con `now` inyectado.
+- **5** (`tests/avisos.rs`, `FakeNotifier` y un ntfy de mentira en
+  `127.0.0.1` para el cliente real):
+  - el aviso no lleva texto, nombre, datos ni IP;
+  - ntfy caído (reintentable o 4xx) no pierde el mensaje;
+  - solo avisan los envíos guardados en buzones con tema;
+  - el cliente real manda `Authorization` y JSON, y clasifica 500, 403 y "no
+    responde";
+  - retención: hilo viejo con fotos, hilo mixto, plazo por buzón, otro buzón
+    y otro sitio intactos, y un mensaje que llega entre la búsqueda y el
+    borrado salva al hilo.
+
+  Unitarias: `payload`, la clasificación de status, reintentos y tope de
+  pendientes (con el reloj de tokio en pausa), la config, el corte de la
+  retención y el prefijo de `delete_later`.
 
 Cada etapa: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` y
 `cargo test` contra el Postgres desechable, y su commit.
@@ -479,3 +526,25 @@ Cada etapa: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` y
    etapa 1.
 8. Ids del buzón: **UUIDv7**, no ULID, por ser un tipo nativo de Postgres. Se ven
    distintos al ejemplo `01JF8Z…` de la ficha; los dos estaban aceptados.
+
+## 13. Revisión final de seguridad (etapa 5, 8 dic 2026)
+
+| Punto | Resultado |
+|---|---|
+| Secretos en logs y `Debug` | Todos son `Secret` (`Debug` = `***`, sin `Display`): llaves de sitios, `DATABASE_URL`, MinIO, Turnstile y ntfy. `expose()` solo se usa para conectar, comparar o mandar el header. Ningún `tracing::` lleva un secreto: los `?` son nombres de sitios, buzones y temas. Hay pruebas del `Debug` de la config con todos los secretos. Los errores de reqwest no llevan headers (ntfy: además `without_url()`, y `NTFY_URL` no acepta `@`) |
+| `/_api` pide la llave | Todo `/_api/…`, también rutas que no existen (`sin_la_llave_del_sitio_no_se_toca_nada`, `leer_requiere_la_llave_del_sitio`). Se compara en tiempo constante solo con la llave del sitio del host. Las llaves malas por IP llevan a 429 |
+| Una llave no sale de su prefijo | Al **leer**, se revisa el prefijo (`serve.rs`, foto en `read.rs`) y una fila fuera de él da 500. **Hallazgo arreglado:** al **borrar** no se revisaba (reemplazo, borrado por API, borrado de mensajes e hilos, envío fallido); una fila mala habría podido borrar un objeto de otro sitio. Ahora `delete_later` recibe el prefijo (`<sitio>/` o `_buzon/<sitio>/<buzon>/`), se salta lo de fuera y lo deja con `error` en el log (prueba `no_borra_fuera_del_prefijo`). La limpieza ya listaba solo dentro de cada prefijo |
+| Errores sin caché | `no-store` en todo error (`error.rs`), en todo `/_api` y en `/_buzon` |
+| Memoria acotada | Subidas: semáforo y partes de 5 MB. Buzón: semáforo propio. `RateLimiter`: poda y techo de 100 000. Avisos: tope de 32 pendientes. Retención: un hilo por transacción |
+| Buzón público | `Origin` ajeno → 403; Turnstile por buzón con host del sitio, cerrado ante fallas (503); límites por IP (`/64`) y por hilo; topes propios; tipo real de las fotos por bytes mágicos |
+| Avisos | Sin contenido del visitante (por tipo); nunca hacen fallar el envío |
+| `unwrap`/`expect` | Prohibidos fuera de pruebas (`clippy`, `-D warnings`) |
+| Dependencias | `cargo audit` sin vulnerabilidades. Siguen las 2 advertencias "unmaintained" que ya se revisaron (`chrono` y `humantime`, por `object_store`). Las 2 que se ignoran en `.cargo/audit.toml` son de drivers de sqlx que no se compilan. Esta etapa no agrega crates |
+
+**Pendiente, sin arreglar** (para decidir):
+- **Avisos en ráfaga.** Un ataque desde muchas IPs, dentro de los límites
+  por IP y por hilo, manda un aviso por mensaje aceptado. Lo frena el tope
+  del buzón (`…_MAX_MESSAGES`), y con Turnstile cuesta mucho más. Si molesta,
+  se puede agregar un tope de avisos por minuto por buzón.
+- La unicidad de llaves entre sitios se compara con `==` al arrancar; no es
+  un canal lateral, porque no depende de nada que mande un cliente.

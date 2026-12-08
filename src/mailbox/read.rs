@@ -24,7 +24,7 @@ use crate::{
     mailbox::{
         self,
         db::{self, ListFilter, Target},
-        Thread, PHOTOS_PREFIX,
+        photos_prefix, Thread,
     },
     objects::delete_later,
     site::Site,
@@ -142,7 +142,7 @@ async fn photo(
         .ok_or(AppError::NotFound)?;
 
     // Una clave fuera del buzón sería un error nuestro: no se sirve.
-    let prefix = format!("{PHOTOS_PREFIX}/{}/{}/", site.name, mailbox.name);
+    let prefix = photos_prefix(&site.name, &mailbox.name);
     if !meta.object_key.starts_with(&prefix) {
         return Err(AppError::Internal(format!(
             "la foto {id} de {}/{} apunta a {}",
@@ -209,7 +209,14 @@ async fn delete_message(
     if count == 0 {
         return Err(AppError::NotFound);
     }
-    delete_later(&state.store, keys, state.config.uploads.old_object_grace).await;
+    let prefix = photos_prefix(&site.name, &mailbox.name);
+    delete_later(
+        &state.store,
+        &prefix,
+        keys,
+        state.config.uploads.old_object_grace,
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -229,6 +236,13 @@ async fn delete_thread(
         Target::Thread(&thread),
     )
     .await?;
-    delete_later(&state.store, keys, state.config.uploads.old_object_grace).await;
+    let prefix = photos_prefix(&site.name, &mailbox.name);
+    delete_later(
+        &state.store,
+        &prefix,
+        keys,
+        state.config.uploads.old_object_grace,
+    )
+    .await;
     Ok(Json(json!({ "borrados": count })))
 }

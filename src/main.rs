@@ -2,8 +2,14 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use publicador::{
-    app, config::Config, mailbox, store::S3Store, sweep, turnstile::CloudflareVerifier, usage,
-    AppState,
+    app,
+    config::Config,
+    mailbox,
+    notify::{Notifier, NtfyNotifier},
+    store::S3Store,
+    sweep,
+    turnstile::CloudflareVerifier,
+    usage, AppState,
 };
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
@@ -62,6 +68,26 @@ async fn main() -> anyhow::Result<()> {
 
     let store = S3Store::new(&config.minio).context("configuración de MinIO inválida")?;
     let verifier = CloudflareVerifier::new().context("no se pudo armar el cliente de Turnstile")?;
+    let topics: Vec<String> = config
+        .sites
+        .iter()
+        .flat_map(|s| {
+            s.mailboxes
+                .iter()
+                .filter(|m| m.ntfy_topic.is_some())
+                .map(|m| format!("{}/{}", s.name, m.name))
+        })
+        .collect();
+    let notifier: Option<Arc<dyn Notifier>> = match &config.ntfy {
+        Some(ntfy) => {
+            if topics.is_empty() {
+                tracing::warn!("NTFY_URL está configurado, pero ningún buzón tiene NTFY_TOPIC");
+            }
+            let n = NtfyNotifier::new(ntfy).context("no se pudo armar el cliente de ntfy")?;
+            Some(Arc::new(n))
+        }
+        None => None,
+    };
 
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
     tracing::info!(
@@ -72,11 +98,17 @@ async fn main() -> anyhow::Result<()> {
             .iter()
             .map(|(s, m)| format!("{s}/{m}"))
             .collect::<Vec<_>>(),
+        avisos = ?topics,
         "escuchando"
     );
 
-    let state = AppState::new(pool, Arc::new(store), Arc::new(verifier), config);
+    let state = AppState::new(pool, Arc::new(store), Arc::new(verifier), notifier, config);
     sweep::spawn(state.pool.clone(), Arc::clone(&state.store), names);
+    mailbox::retention::spawn(
+        state.pool.clone(),
+        Arc::clone(&state.store),
+        Arc::clone(&state.config),
+    );
 
     let listener = TcpListener::bind(addr).await?;
     // La IP del socket es el respaldo de `CF-Connecting-IP` para los límites

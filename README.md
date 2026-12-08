@@ -6,11 +6,11 @@ varios clientes, cada uno con su llave. Rust (axum + sqlx) sobre Postgres
 servidor.
 
 También tiene un **buzón**: mensajes con fotos que los visitantes de un sitio
-mandan sin iniciar sesión y que el dueño del sitio lee con su llave (después,
-con aviso al celular por ntfy).
+mandan sin iniciar sesión y que el dueño del sitio lee con su llave, con
+aviso al celular por ntfy.
 
-> **Estado: en construcción.** Este README describe lo que el servicio va a
-> hacer. Mientras una etapa no esté ✅, no programes contra esa parte.
+> **Estado:** las etapas aprobadas están ✅. Mientras una etapa no esté ✅,
+> no programes contra esa parte.
 
 | Etapa | Qué | Estado |
 |-------|-----|--------|
@@ -18,8 +18,8 @@ con aviso al celular por ntfy).
 | 1 | Esqueleto: config, salud, migraciones, almacenamiento, CI | ✅ |
 | 2 | Servir sitios (solo lectura) | ✅ |
 | 3 | API de subida (aquí ya sirve para el visor de cocinas) | ✅ |
-| 4 | Buzón: recibir y leer | 🔍 en revisión |
-| 5 | Avisos por ntfy y limpieza de hilos viejos | ⏳ |
+| 4 | Buzón: recibir y leer | ✅ |
+| 5 | Avisos por ntfy y limpieza de hilos viejos | 🔍 en revisión |
 
 ## Un solo puerto, el `Host` decide el sitio
 
@@ -362,12 +362,39 @@ y bloquear las publicaciones.
 Al llegar a cualquiera, 507 hasta que el dueño borre mensajes. El uso se lleva
 exacto en Postgres, como el de los sitios.
 
-### Avisos y limpieza (etapa 5)
+### Aviso al celular (ntfy)
 
-- **Aviso por ntfy** al llegar un mensaje. Si ntfy falla, el mensaje no se
-  pierde.
-- **Limpieza**: los hilos sin mensajes en 6 meses se borran con sus fotos. El
-  plazo se configura por buzón.
+Si el buzón tiene tema (`…_NTFY_TOPIC`), cada mensaje guardado manda un aviso
+a ese tema de ntfy. Por ejemplo:
+
+> **Mensaje nuevo en cocinas**
+> Sitio visor-elcocinator, hilo k3x9a2m7qp, 2 fotos
+
+- **El aviso no lleva el contenido**: ni el texto, ni el nombre, ni `datos`,
+  ni la IP de quien lo mandó. Solo el sitio, el buzón, el hilo y cuántas
+  fotos. Para leer el mensaje hay que pedirlo con la llave.
+- **Un fallo de ntfy nunca hace fallar el envío.** El aviso sale después de
+  guardar el mensaje, en una tarea aparte: el visitante ya recibió su 201.
+  - Si ntfy no responde, o responde 429 o 5xx, se intenta 3 veces (de
+    inmediato, a los 5 s y a los 30 s).
+  - Un 4xx (token o permiso mal) no se reintenta.
+  - Si fallan todos los intentos, queda en el log y el mensaje sigue en el
+    buzón.
+- Hay un tope de 32 avisos pendientes. Si ntfy está caído y llegan más, los
+  de más se tiran (con aviso en el log) en vez de juntarse en memoria.
+- Envíos rechazados (400, 429, 507…) no avisan.
+
+### Retención
+
+Un hilo sin mensajes nuevos en **6 meses** (183 días; `…_RETENTION_DAYS`
+para otro plazo) se borra solo, con sus fotos.
+
+- Corre al arrancar y cada 24 h.
+- Cuenta desde el **último** mensaje del hilo: un hilo con actividad reciente
+  se queda entero.
+- Si llega un mensaje mientras se borra, el hilo se salva (se revisa con el
+  buzón bloqueado).
+- Los buzones que salieron de la config no se tocan.
 
 ## Configuración
 
@@ -396,6 +423,10 @@ exacto en Postgres, como el de los sitios.
 | `MAILBOX_<SITIO>__<BUZON>_MAX_MESSAGES` | no | `20000` | Mensajes en todo el buzón |
 | `MAILBOX_<SITIO>__<BUZON>_MESSAGES_PER_THREAD` | no | `500` | Mensajes por hilo |
 | `MAILBOX_<SITIO>__<BUZON>_TURNSTILE_SECRET` | no | | Secreto de Turnstile. Si está, el buzón **exige** Turnstile |
+| `MAILBOX_<SITIO>__<BUZON>_NTFY_TOPIC` | no | | Tema de ntfy al que se avisa cada mensaje (letras, números, `_` y `-`, hasta 64). Sin él, el buzón no avisa |
+| `MAILBOX_<SITIO>__<BUZON>_RETENTION_DAYS` | no | `183` | Días sin mensajes tras los que se borra un hilo |
+| `NTFY_URL` | si algún buzón tiene tema | | Base de ntfy, `http://` o `https://`, sin usuario ni contraseña |
+| `NTFY_TOKEN` | si algún buzón tiene tema | | Token de ntfy con permiso de escritura en esos temas (Secret) |
 | `MAILBOX_PER_IP_PER_MIN` | no | `5` | Envíos al buzón por minuto desde una IP (una IPv6 cuenta por su `/64`) |
 | `MAILBOX_PER_THREAD_PER_MIN` | no | `10` | Envíos por minuto a un mismo hilo, de cualquier IP |
 | `MAILBOX_MAX_CONCURRENT` | no | `2` | Envíos con fotos a la vez, aparte de las subidas de la API (que un formulario público no deje a la API en 503) |
@@ -474,6 +505,14 @@ Lo prepara quien opera el cluster en `k3s-manifests`, no este repo:
 - Si algún buzón usa Turnstile: el **secreto** en el Secret del servicio y
   **salida HTTPS** hacia `challenges.cloudflare.com` (si hay NetworkPolicy de
   egress).
+- Si algún buzón avisa por ntfy:
+  - `NTFY_TOKEN` va en el **Secret** del servicio;
+  - `NTFY_URL` puede ser el Service interno de ntfy (no hace falta salir a
+    internet);
+  - salida hacia ntfy, si hay NetworkPolicy de egress;
+  - un **usuario de ntfy propio** del servicio, con escritura **solo** en los
+    temas de los buzones, y no un token que pueda escribir en cualquier tema;
+  - los temas, con quién los lee.
 - **Recursos**: una réplica, con un límite de memoria de unos cientos de MiB.
 - Sondas: `/healthz` (el proceso vive) y `/readyz` (además, Postgres
   responde). `/readyz` **no** depende de MinIO: con una réplica, un parpadeo de

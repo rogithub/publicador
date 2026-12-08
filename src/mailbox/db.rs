@@ -301,10 +301,12 @@ pub async fn mark_read(
     Ok(done.rows_affected())
 }
 
-/// Qué borrar: un mensaje o un hilo completo.
+/// Qué borrar: un mensaje, un hilo completo, o un hilo completo solo si no
+/// tiene mensajes desde `cutoff` (segundos Unix; la retención).
 pub enum Target<'a> {
     Message(Uuid),
     Thread(&'a Thread),
+    StaleThread { thread: &'a Thread, cutoff: f64 },
 }
 
 /// Borra mensajes (y sus fotos, por la cascada) y descuenta su uso. Devuelve
@@ -321,20 +323,28 @@ pub async fn delete(
         .bind(mailbox)
         .execute(&mut *tx)
         .await?;
-    let (id, thread) = match target {
-        Target::Message(id) => (Some(id), None),
-        Target::Thread(t) => (None, Some(t.as_str())),
+    let (id, thread, cutoff) = match target {
+        Target::Message(id) => (Some(id), None, None),
+        Target::Thread(t) => (None, Some(t.as_str()), None),
+        Target::StaleThread { thread, cutoff } => (None, Some(thread.as_str()), Some(cutoff)),
     };
+    // Con la fila de uso bloqueada no entra ningún mensaje: si el hilo
+    // recibió uno después de que se eligió para la retención, se queda entero.
     let gone: Vec<(Uuid, i64)> = sqlx::query_as(
         "SELECT id, size_bytes FROM messages
          WHERE site = $1 AND mailbox = $2
            AND ($3::uuid IS NULL OR id = $3)
-           AND ($4::text IS NULL OR thread = $4)",
+           AND ($4::text IS NULL OR thread = $4)
+           AND ($5::float8 IS NULL OR NOT EXISTS (
+                SELECT 1 FROM messages n
+                WHERE n.site = $1 AND n.mailbox = $2 AND n.thread = $4
+                  AND n.created_at >= to_timestamp($5)))",
     )
     .bind(site)
     .bind(mailbox)
     .bind(id)
     .bind(thread)
+    .bind(cutoff)
     .fetch_all(&mut *tx)
     .await?;
     if gone.is_empty() {
@@ -359,6 +369,29 @@ pub async fn delete(
         u64::try_from(ids.len()).unwrap_or(u64::MAX),
         photos.into_iter().map(|(key, _)| key).collect(),
     ))
+}
+
+/// Hilos cuyo último mensaje es anterior a `cutoff` (segundos Unix). Sin
+/// bloquear: el borrado vuelve a revisarlo con la fila de uso bloqueada
+/// ([`Target::StaleThread`]).
+pub async fn stale_threads(
+    pool: &PgPool,
+    site: &str,
+    mailbox: &str,
+    cutoff: f64,
+) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar(
+        "SELECT thread FROM messages
+         WHERE site = $1 AND mailbox = $2
+         GROUP BY thread
+         HAVING max(created_at) < to_timestamp($3)
+         ORDER BY thread",
+    )
+    .bind(site)
+    .bind(mailbox)
+    .bind(cutoff)
+    .fetch_all(pool)
+    .await
 }
 
 async fn add_usage(
@@ -446,6 +479,8 @@ mod tests {
             max_messages: 10,
             messages_per_thread: 3,
             turnstile_secret: None,
+            ntfy_topic: None,
+            retention: std::time::Duration::from_secs(1),
         }
     }
 

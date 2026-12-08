@@ -9,6 +9,7 @@ pub mod config;
 pub mod db;
 pub mod magic;
 pub mod read;
+pub mod retention;
 pub mod submit;
 
 use std::fmt;
@@ -18,6 +19,11 @@ use crate::{error::AppError, mailbox::config::Mailbox, site::Site};
 /// Prefijo de las fotos en el bucket: `_buzon/<sitio>/<buzon>/<hilo>/<id>`.
 /// Los sitios no pueden empezar con `_`, así que nunca choca con sus archivos.
 pub const PHOTOS_PREFIX: &str = "_buzon";
+
+/// Donde van las fotos de un buzón: `_buzon/<sitio>/<buzon>/`.
+pub fn photos_prefix(site: &str, mailbox: &str) -> String {
+    format!("{PHOTOS_PREFIX}/{site}/{mailbox}/")
+}
 
 pub const MAX_TEXT_CHARS: usize = 4000;
 pub const MAX_NAME_CHARS: usize = 100;

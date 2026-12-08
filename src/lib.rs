@@ -14,6 +14,7 @@ pub mod files;
 pub mod host;
 pub mod ip;
 pub mod mailbox;
+pub mod notify;
 pub mod objects;
 pub mod path;
 pub mod quota;
@@ -43,7 +44,12 @@ use sqlx::PgPool;
 use tower_http::trace::TraceLayer;
 
 use crate::{
-    config::Config, error::AppError, ratelimit::RateLimiter, store::Store, turnstile::Verifier,
+    config::Config,
+    error::AppError,
+    notify::{Dispatcher, Notifier},
+    ratelimit::RateLimiter,
+    store::Store,
+    turnstile::Verifier,
     upload::UploadSlots,
 };
 
@@ -65,6 +71,8 @@ pub struct AppState {
     /// Lugares para envíos con fotos, aparte de los de la API.
     pub mailbox_slots: Arc<UploadSlots>,
     pub verifier: Arc<dyn Verifier>,
+    /// Avisos por ntfy; `None` si no está configurado (ningún buzón avisa).
+    pub notices: Option<Dispatcher>,
 }
 
 impl AppState {
@@ -72,6 +80,7 @@ impl AppState {
         pool: PgPool,
         store: Arc<dyn Store>,
         verifier: Arc<dyn Verifier>,
+        notifier: Option<Arc<dyn Notifier>>,
         config: Config,
     ) -> Self {
         let wait = config.uploads.queue_wait;
@@ -86,6 +95,7 @@ impl AppState {
             mailbox_limiter: Arc::new(RateLimiter::new()),
             mailbox_slots: Arc::new(mailbox_slots),
             verifier,
+            notices: notifier.map(Dispatcher::new),
         }
     }
 }

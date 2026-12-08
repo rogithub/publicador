@@ -12,9 +12,9 @@ en el mismo commit.
 
 ## Estado
 
-Etapas 1 a 3 terminadas y aprobadas; la **4 (buzón: recibir y leer)** está
-en revisión. Sigue la **5**: avisos por ntfy y retención de hilos viejos.
-Actualiza esta línea al cerrar cada etapa.
+Etapas 1 a 4 terminadas y aprobadas; la **5 (avisos por ntfy y retención de
+hilos)**, la última del encargo, está en revisión. Actualiza esta línea al
+cerrar cada etapa.
 
 ## Forma de trabajo
 

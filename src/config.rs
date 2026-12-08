@@ -26,6 +26,57 @@ pub struct Config {
     /// Intentos con llave mala por minuto y por IP antes de responder 429.
     pub auth_failures_per_min: u32,
     pub mailbox: MailboxLimits,
+    /// Para avisar por ntfy. Obligatorio si algún buzón tiene tema.
+    pub ntfy: Option<NtfyConfig>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NtfyConfig {
+    /// Base de ntfy, sin `/` al final (p. ej. el Service interno).
+    pub url: String,
+    /// Token con permiso de escritura en los temas de los buzones.
+    pub token: Secret,
+}
+
+impl NtfyConfig {
+    /// `NTFY_URL` y `NTFY_TOKEN`: las dos o ninguna. Si algún buzón tiene
+    /// tema, son obligatorias.
+    fn from_lookup(
+        get: &impl Fn(&str) -> Option<String>,
+        sites: &Sites,
+    ) -> anyhow::Result<Option<Self>> {
+        let wanted = sites
+            .iter()
+            .flat_map(|s| s.mailboxes.iter())
+            .any(|m| m.ntfy_topic.is_some());
+        let url = get("NTFY_URL").map(|u| u.trim().trim_end_matches('/').to_string());
+        let token = get("NTFY_TOKEN").map(|t| t.trim().to_string());
+        let (url, token) = match (url, token) {
+            (None, None) if wanted => {
+                bail!("falta la variable de entorno NTFY_URL (hay buzones con NTFY_TOPIC)")
+            }
+            (None, None) => return Ok(None),
+            (None, Some(_)) => bail!("falta la variable de entorno NTFY_URL"),
+            (Some(_), None) => bail!("falta la variable de entorno NTFY_TOKEN"),
+            (Some(url), Some(token)) => (url, token),
+        };
+        if !(url.starts_with("http://") || url.starts_with("https://"))
+            || url.len() <= "https://".len()
+        {
+            bail!("NTFY_URL debe empezar con http:// o https://");
+        }
+        // Una credencial en la URL podría salir en un error; va en el token.
+        if url.contains('@') {
+            bail!("NTFY_URL no lleva usuario ni contraseña: el token va en NTFY_TOKEN");
+        }
+        if token.is_empty() {
+            bail!("NTFY_TOKEN está vacío");
+        }
+        Ok(Some(Self {
+            url,
+            token: Secret::new(token),
+        }))
+    }
 }
 
 /// Límites de las subidas: acotan la memoria y que un cliente lento no acapare
@@ -119,6 +170,8 @@ impl Config {
             bail!("AUTH_FAILURES_PER_MIN debe ser mayor que 0");
         }
 
+        let ntfy = NtfyConfig::from_lookup(&get, &sites)?;
+
         Ok(Self {
             database_url,
             port,
@@ -127,6 +180,7 @@ impl Config {
             uploads,
             auth_failures_per_min,
             mailbox: MailboxLimits::from_lookup(&get)?,
+            ntfy,
         })
     }
 }
@@ -257,10 +311,75 @@ mod tests {
         }
     }
 
+    const NTFY_TOKEN: &str = "tk_token-de-ntfy-de-prueba";
+
+    /// Un buzón con tema de ntfy.
+    fn with_topic() -> HashMap<String, String> {
+        let mut v = vars();
+        v.insert("SITE_MAILBOXES_VISOR".into(), "cocinas".into());
+        v.insert(
+            "MAILBOX_VISOR__COCINAS_NTFY_TOPIC".into(),
+            "jonas-cocinas".into(),
+        );
+        v
+    }
+
+    #[test]
+    fn ntfy_es_opcional_sin_temas() {
+        assert!(load(&vars()).unwrap().ntfy.is_none());
+        // Configurado sin temas: arranca (el log lo avisa).
+        let mut v = vars();
+        v.insert("NTFY_URL".into(), "http://ntfy.example".into());
+        v.insert("NTFY_TOKEN".into(), NTFY_TOKEN.into());
+        assert!(load(&v).unwrap().ntfy.is_some());
+    }
+
+    #[test]
+    fn lee_ntfy() {
+        let mut v = with_topic();
+        v.insert("NTFY_URL".into(), " https://ntfy.example.com/ ".into());
+        v.insert("NTFY_TOKEN".into(), NTFY_TOKEN.into());
+        let ntfy = load(&v).unwrap().ntfy.unwrap();
+        assert_eq!(ntfy.url, "https://ntfy.example.com");
+        assert_eq!(ntfy.token.expose(), NTFY_TOKEN);
+    }
+
+    #[test]
+    fn ntfy_incompleto_o_malo_no_arranca() {
+        let url = ("NTFY_URL", "http://ntfy.example");
+        let token = ("NTFY_TOKEN", NTFY_TOKEN);
+        for (pairs, msg) in [
+            (vec![], "NTFY_URL"),
+            (vec![url], "NTFY_TOKEN"),
+            (vec![token], "NTFY_URL"),
+            (vec![("NTFY_URL", "ntfy.example"), token], "NTFY_URL"),
+            (vec![("NTFY_URL", "https://"), token], "NTFY_URL"),
+            (
+                vec![("NTFY_URL", "https://u:p@ntfy.example"), token],
+                "NTFY_TOKEN",
+            ),
+            (vec![url, ("NTFY_TOKEN", "  ")], "vacío"),
+        ] {
+            let mut v = with_topic();
+            for (k, value) in &pairs {
+                v.insert((*k).to_string(), (*value).to_string());
+            }
+            let err = format!("{:#}", load(&v).unwrap_err());
+            assert!(err.contains(msg), "{pairs:?}: {err}");
+        }
+        // Sin temas, una sola de las dos también es un error.
+        let mut v = vars();
+        v.insert("NTFY_URL".into(), "http://ntfy.example".into());
+        assert!(load(&v).is_err());
+    }
+
     #[test]
     fn el_debug_no_muestra_secretos() {
-        let shown = format!("{:?}", load(&vars()).unwrap());
-        for secret in [TOKEN, DB_PASS, MINIO_PASS] {
+        let mut v = with_topic();
+        v.insert("NTFY_URL".into(), "http://ntfy.example".into());
+        v.insert("NTFY_TOKEN".into(), NTFY_TOKEN.into());
+        let shown = format!("{:?}", load(&v).unwrap());
+        for secret in [TOKEN, DB_PASS, MINIO_PASS, NTFY_TOKEN] {
             assert!(!shown.contains(secret), "se filtró {secret}");
         }
     }

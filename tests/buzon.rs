@@ -14,7 +14,7 @@ use std::{
 
 use axum::{
     body::Body,
-    http::{header, HeaderName, Method, Request, StatusCode},
+    http::{header, Method, Request, StatusCode},
     Router,
 };
 use bytes::Bytes;
@@ -30,14 +30,16 @@ use tokio::sync::mpsc;
 use uuid::{NoContext, Timestamp, Uuid};
 
 use common::{
+    buzon::{
+        api, auth, content_type, jpeg, photo_keys, png, post, post_ok, post_to, usage, webp, Form,
+        CF_IP,
+    },
     config_with, request, send, send_body, test_app_full, TestResponse, HOST, HOST_LANDING,
     TOKEN_LANDING, TOKEN_VISOR,
 };
 
 const KB: usize = 1024;
 const MIB: usize = 1024 * 1024;
-const BOUNDARY: &str = "limite-de-prueba-7MA4YWxkTrZu0gW";
-const CF_IP: HeaderName = HeaderName::from_static("cf-connecting-ip");
 
 /// `visor` tiene tres buzones: `cocinas` (sin Turnstile), `seguro` (con
 /// Turnstile) y `chico` (1 MB, 3 mensajes, 2 por hilo). `landing` también
@@ -86,135 +88,6 @@ async fn setup(pool: PgPool, extra: &[(&str, &str)]) -> Setup {
     }
 }
 
-/// Un `multipart/form-data` armado a mano, en el orden en que se agregan las
-/// partes.
-#[derive(Default, Clone)]
-struct Form {
-    body: Vec<u8>,
-}
-
-impl Form {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn text(mut self, name: &str, value: &str) -> Self {
-        self.part(
-            &format!("Content-Disposition: form-data; name=\"{name}\""),
-            value.as_bytes(),
-        );
-        self
-    }
-
-    fn file(mut self, name: &str, filename: &str, data: &[u8]) -> Self {
-        self.part(
-            &format!(
-                "Content-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\nContent-Type: image/jpeg"
-            ),
-            data,
-        );
-        self
-    }
-
-    fn photo(self, data: &[u8]) -> Self {
-        self.file("fotos", "foto.jpg", data)
-    }
-
-    fn part(&mut self, headers: &str, data: &[u8]) {
-        self.body
-            .extend_from_slice(format!("--{BOUNDARY}\r\n{headers}\r\n\r\n").as_bytes());
-        self.body.extend_from_slice(data);
-        self.body.extend_from_slice(b"\r\n");
-    }
-
-    fn build(mut self) -> Vec<u8> {
-        self.body
-            .extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
-        self.body
-    }
-}
-
-fn content_type() -> String {
-    format!("multipart/form-data; boundary={BOUNDARY}")
-}
-
-fn filler(n: usize) -> Vec<u8> {
-    (0..n).map(|i| (i % 251) as u8).collect()
-}
-
-fn jpeg(n: usize) -> Vec<u8> {
-    let mut v = vec![0xFF, 0xD8, 0xFF, 0xE0];
-    v.extend(filler(n - 4));
-    v
-}
-
-fn png(n: usize) -> Vec<u8> {
-    let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
-    v.extend(filler(n - 8));
-    v
-}
-
-fn webp(n: usize) -> Vec<u8> {
-    let mut v = b"RIFF\0\0\0\0WEBP".to_vec();
-    v.extend(filler(n - 12));
-    v
-}
-
-/// `POST /_buzon/{buzon}/{hilo}` a `host` con headers extra.
-async fn post_to(
-    app: &Router,
-    host: &str,
-    path: &str,
-    form: Form,
-    extra: &[(HeaderName, &str)],
-) -> TestResponse {
-    let body = form.build();
-    let len = body.len().to_string();
-    let ct = content_type();
-    let mut headers = vec![
-        (header::CONTENT_TYPE, ct.as_str()),
-        (header::CONTENT_LENGTH, len.as_str()),
-    ];
-    headers.extend(extra.iter().cloned());
-    send_body(
-        app,
-        Method::POST,
-        Some(host),
-        &format!("/_buzon/{path}"),
-        &headers,
-        Body::from(body),
-    )
-    .await
-}
-
-async fn post(app: &Router, path: &str, form: Form) -> TestResponse {
-    post_to(app, HOST, path, form, &[]).await
-}
-
-/// Un mensaje que pasa, con el texto dado; devuelve su id.
-async fn post_ok(app: &Router, path: &str, text: &str) -> String {
-    let res = post(app, path, Form::new().text("texto", text)).await;
-    assert_eq!(res.status, StatusCode::CREATED, "{:?}", res.body);
-    res.json()["id"].as_str().unwrap().to_string()
-}
-
-fn auth(token: &str) -> String {
-    format!("Bearer {token}")
-}
-
-/// Una petición a `/_api/buzon/…` de `visor` con su llave.
-async fn api(app: &Router, method: Method, uri: &str) -> TestResponse {
-    let key = auth(TOKEN_VISOR);
-    send(
-        app,
-        method,
-        Some(HOST),
-        &format!("/_api/buzon/{uri}"),
-        &[(header::AUTHORIZATION, &key)],
-    )
-    .await
-}
-
 async fn mark_read(app: &Router, mailbox: &str, ids: Value) -> TestResponse {
     let key = auth(TOKEN_VISOR);
     send_body(
@@ -237,41 +110,6 @@ fn ids_of(res: &TestResponse) -> Vec<String> {
         .unwrap()
         .iter()
         .map(|m| m["id"].as_str().unwrap().to_string())
-        .collect()
-}
-
-/// `(used_bytes, message_count)` del buzón, comprobando que coinciden con
-/// los mensajes y las fotos.
-async fn usage(pool: &PgPool, site: &str, mailbox: &str) -> (i64, i64) {
-    let usage: (i64, i64) = sqlx::query_as(
-        "SELECT used_bytes, message_count FROM mailbox_usage WHERE site = $1 AND mailbox = $2",
-    )
-    .bind(site)
-    .bind(mailbox)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    let real: (i64, i64) = sqlx::query_as(
-        "SELECT (COALESCE((SELECT SUM(size_bytes) FROM messages WHERE site = $1 AND mailbox = $2), 0)
-               + COALESCE((SELECT SUM(p.size_bytes) FROM photos p JOIN messages m ON m.id = p.message_id
-                           WHERE m.site = $1 AND m.mailbox = $2), 0))::bigint,
-                (SELECT count(*) FROM messages WHERE site = $1 AND mailbox = $2)",
-    )
-    .bind(site)
-    .bind(mailbox)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert_eq!(usage, real, "mailbox_usage no cuadra para {site}/{mailbox}");
-    usage
-}
-
-fn photo_keys(store: &MemoryStore) -> Vec<String> {
-    store
-        .keys()
-        .into_iter()
-        .map(|k| k.to_string())
-        .filter(|k| k.starts_with("_buzon/"))
         .collect()
 }
 

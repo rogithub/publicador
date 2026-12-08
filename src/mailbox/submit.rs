@@ -39,9 +39,10 @@ use crate::{
         self,
         config::Mailbox,
         db::{self, CommitError, Full, NewMessage, NewPhoto},
-        magic, validate_data, validate_name, validate_text, Thread, MAX_DATA_BYTES, MAX_NAME_CHARS,
-        MAX_PHOTOS, MAX_PHOTO_BYTES, MAX_TEXT_CHARS, PHOTOS_PREFIX,
+        magic, photos_prefix, validate_data, validate_name, validate_text, Thread, MAX_DATA_BYTES,
+        MAX_NAME_CHARS, MAX_PHOTOS, MAX_PHOTO_BYTES, MAX_TEXT_CHARS,
     },
+    notify::Notice,
     objects::delete_later,
     secret::Secret,
     site::Site,
@@ -110,6 +111,7 @@ pub async fn submit(
                 status = 201,
                 "buzón: mensaje"
             );
+            notify(&state, &site, &mailbox, &thread, progress.photos);
             (StatusCode::CREATED, Json(json!({ "id": id }))).into_response()
         }
         Err(err) => {
@@ -127,6 +129,26 @@ pub async fn submit(
             err.into_response()
         }
     }
+}
+
+/// Avisa del mensaje ya guardado, si el buzón tiene tema. No espera a ntfy
+/// ni puede fallar: el envío ya salió bien. Solo van el sitio, el buzón, el
+/// hilo y cuántas fotos; nada de lo que escribió el visitante.
+fn notify(state: &AppState, site: &Site, mailbox_name: &str, thread: &str, photos: usize) {
+    let (Some(notices), Some(topic)) = (
+        state.notices.as_ref(),
+        site.mailbox(mailbox_name)
+            .and_then(|m| m.ntfy_topic.as_deref()),
+    ) else {
+        return;
+    };
+    let notice = Notice {
+        site: site.name.clone(),
+        mailbox: mailbox_name.to_string(),
+        thread: thread.to_string(),
+        photos,
+    };
+    notices.dispatch(topic, notice);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -192,7 +214,8 @@ async fn receive(
         // Las fotos que ya están en MinIO no quedaron registradas: nadie las
         // ve, y si esto falla las recoge la limpieza.
         let keys = form.photos.iter().map(|p| p.object_key.clone()).collect();
-        delete_later(&state.store, keys, Duration::ZERO).await;
+        let prefix = mailbox::photos_prefix(&site.name, &mailbox.name);
+        delete_later(&state.store, &prefix, keys, Duration::ZERO).await;
     }
     result
 }
@@ -408,8 +431,9 @@ impl Form<'_> {
 
         let id = Uuid::now_v7();
         let key = ObjectKey::new(format!(
-            "{PHOTOS_PREFIX}/{}/{}/{}/{id}",
-            self.site.name, self.mailbox.name, self.thread
+            "{}{}/{id}",
+            photos_prefix(&self.site.name, &self.mailbox.name),
+            self.thread
         ))
         .map_err(|e| AppError::Internal(e.to_string()))?;
         let (cap, limit) = if MAX_PHOTO_BYTES <= self.bytes_left {

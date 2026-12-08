@@ -180,6 +180,7 @@ async fn upload(
         Ok(replaced) => {
             delete_later(
                 &state.store,
+                &site.key_prefix(),
                 replaced.into_iter().collect(),
                 limits.old_object_grace,
             )
@@ -240,14 +241,14 @@ async fn delete_path(
         let prefix = SafePrefix::from_encoded(raw).map_err(bad_path)?;
         let keys = files::delete_prefix(&state.pool, &site.name, &prefix).await?;
         let count = keys.len();
-        delete_later(&state.store, keys, grace).await;
+        delete_later(&state.store, &site.key_prefix(), keys, grace).await;
         return Ok(Json(json!({ "borrados": count })).into_response());
     }
     let path = SafePath::from_encoded(raw).map_err(bad_path)?;
     let key = files::delete_file(&state.pool, &site.name, &path)
         .await?
         .ok_or(AppError::NotFound)?;
-    delete_later(&state.store, vec![key], grace).await;
+    delete_later(&state.store, &site.key_prefix(), vec![key], grace).await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

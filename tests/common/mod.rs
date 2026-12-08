@@ -24,12 +24,15 @@ use publicador::{
     app,
     config::Config,
     mailbox,
+    notify::{FakeNotifier, Notifier},
     store::{MemoryStore, ObjectKey, Store},
     turnstile::FakeVerifier,
     usage, AppState,
 };
 use sqlx::PgPool;
 use tower::ServiceExt;
+
+pub mod buzon;
 
 /// Sitio `visor`, con dos hosts.
 pub const HOST: &str = "visor.example.com";
@@ -83,6 +86,17 @@ pub async fn test_app_full(
     verifier: Arc<FakeVerifier>,
     config: Config,
 ) -> Router {
+    test_app_notify(pool, store, verifier, None, config).await
+}
+
+/// Con avisos: `notifier` hace las veces de ntfy.
+pub async fn test_app_notify(
+    pool: PgPool,
+    store: Arc<MemoryStore>,
+    verifier: Arc<FakeVerifier>,
+    notifier: Option<Arc<FakeNotifier>>,
+    config: Config,
+) -> Router {
     usage::ensure_sites(&pool, &config.sites.names())
         .await
         .unwrap();
@@ -94,7 +108,8 @@ pub async fn test_app_full(
     mailbox::db::ensure_mailboxes(&pool, &mailboxes)
         .await
         .unwrap();
-    app(AppState::new(pool, store, verifier, config))
+    let notifier = notifier.map(|n| n as Arc<dyn Notifier>);
+    app(AppState::new(pool, store, verifier, notifier, config))
 }
 
 /// Un sha256 de mentira pero estable: en la etapa 2 nadie lo recalcula.
