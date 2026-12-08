@@ -12,9 +12,9 @@ en el mismo commit.
 
 ## Estado
 
-Etapas 1 a 4 terminadas y aprobadas; la **5 (avisos por ntfy y retención de
-hilos)**, la última del encargo, está en revisión. Actualiza esta línea al
-cerrar cada etapa.
+Las 5 etapas del encargo están terminadas y aprobadas (la 5 el 8 dic 2026).
+El servicio está completo; lo que siga es mantenimiento o un encargo nuevo
+(vuelve a plan mode). Actualiza esta línea si cambia el estado.
 
 ## Forma de trabajo
 

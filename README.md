@@ -19,7 +19,7 @@ aviso al celular por ntfy.
 | 2 | Servir sitios (solo lectura) | ✅ |
 | 3 | API de subida (aquí ya sirve para el visor de cocinas) | ✅ |
 | 4 | Buzón: recibir y leer | ✅ |
-| 5 | Avisos por ntfy y limpieza de hilos viejos | 🔍 en revisión |
+| 5 | Avisos por ntfy y limpieza de hilos viejos | ✅ |
 
 ## Un solo puerto, el `Host` decide el sitio
 
