@@ -1,6 +1,7 @@
 //! `/_api/buzon/{buzon}/…`: el dueño lee, marca y borra los mensajes con la
-//! llave de su sitio (ya revisada por [`crate::auth`]). Un buzón de otro sitio
-//! no existe aquí: 404.
+//! llave de su sitio (ya revisada por [`crate::auth`]). La llave de lectura del
+//! buzón solo llega a listar, bajar fotos y marcar. Un buzón de otro sitio no
+//! existe aquí: 404.
 
 use std::sync::Arc;
 

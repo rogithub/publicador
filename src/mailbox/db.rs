@@ -479,6 +479,7 @@ mod tests {
             max_messages: 10,
             messages_per_thread: 3,
             turnstile_secret: None,
+            read_token: None,
             ntfy_topic: None,
             retention: std::time::Duration::from_secs(1),
         }

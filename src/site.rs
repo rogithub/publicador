@@ -29,13 +29,21 @@ pub struct Site {
     pub token: Secret,
     pub quota_bytes: u64,
     pub uploads_per_min: u32,
-    /// Los buzones del sitio; se leen con la llave del sitio.
+    /// Los buzones del sitio; se leen con la llave del sitio o, si la tienen,
+    /// con su llave de lectura.
     pub mailboxes: Vec<Mailbox>,
 }
 
 impl Site {
     pub fn mailbox(&self, name: &str) -> Option<&Mailbox> {
         self.mailboxes.iter().find(|m| m.name == name)
+    }
+
+    /// Sus llaves de lectura, con el buzón que abre cada una.
+    pub fn read_tokens(&self) -> impl Iterator<Item = (&str, &Secret)> {
+        self.mailboxes
+            .iter()
+            .filter_map(|m| Some((m.name.as_str(), m.read_token.as_ref()?)))
     }
 
     /// El prefijo de sus archivos en el bucket: `<sitio>/`.
@@ -113,7 +121,8 @@ pub fn parse_sites(
         if list.iter().any(|s| s.name == name) {
             bail!("sitio repetido en SITES: {name}");
         }
-        let site = Arc::new(parse_site(get, &name, min_token_len, &list)?);
+        let site = Arc::new(parse_site(get, &name, min_token_len)?);
+        check_unique_tokens(&site, &list)?;
         for host in &site.hosts {
             if let Some(other) = by_host.get(host) {
                 bail!(
@@ -133,7 +142,6 @@ fn parse_site(
     get: &impl Fn(&str) -> Option<String>,
     name: &str,
     min_token_len: usize,
-    previous: &[Arc<Site>],
 ) -> anyhow::Result<Site> {
     let key = env_key(name);
 
@@ -153,9 +161,6 @@ fn parse_site(
         get(&format!("SITE_TOKEN_{key}")).with_context(|| format!("falta SITE_TOKEN_{key}"))?;
     if token.len() < min_token_len {
         bail!("SITE_TOKEN_{key} debe tener al menos {min_token_len} caracteres");
-    }
-    if previous.iter().any(|s| s.token.expose() == token) {
-        bail!("SITE_TOKEN_{key} repite la llave de otro sitio");
     }
 
     let quota_mb: u64 = parse_or(get, &format!("SITE_QUOTA_MB_{key}"), DEFAULT_QUOTA_MB)?;
@@ -179,8 +184,33 @@ fn parse_site(
         token: Secret::new(token),
         quota_bytes,
         uploads_per_min,
-        mailboxes: parse_mailboxes(get, &key)?,
+        mailboxes: parse_mailboxes(get, &key, min_token_len)?,
     })
+}
+
+/// Ninguna llave se repite, ni entre sitios ni entre una de sitio y una de
+/// lectura: si no, la de lectura podría publicar y borrar.
+fn check_unique_tokens(site: &Site, previous: &[Arc<Site>]) -> anyhow::Result<()> {
+    let key = env_key(&site.name);
+    let mut seen: Vec<&str> = previous
+        .iter()
+        .flat_map(|s| std::iter::once(&s.token).chain(s.read_tokens().map(|(_, t)| t)))
+        .map(Secret::expose)
+        .collect();
+    if seen.contains(&site.token.expose()) {
+        bail!("SITE_TOKEN_{key} repite la llave de otro sitio");
+    }
+    seen.push(site.token.expose());
+    for (mailbox, token) in site.read_tokens() {
+        if seen.contains(&token.expose()) {
+            bail!(
+                "MAILBOX_{key}__{}_READ_TOKEN repite otra llave",
+                env_key(mailbox)
+            );
+        }
+        seen.push(token.expose());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -286,6 +316,61 @@ mod tests {
         assert!(with(&[("SITES", "a"), ("SITE_QUOTA_MB_A", "0")]).contains("mayor que 0"));
         assert!(with(&[("SITES", "a"), ("SITE_QUOTA_MB_A", "-1")]).contains("inválido"));
         assert!(with(&[("SITES", "a"), ("SITE_UPLOADS_PER_MIN_A", "0")]).contains("mayor que 0"));
+    }
+
+    #[test]
+    fn las_llaves_de_lectura_no_repiten_otra() {
+        const READ: &str = "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr";
+        let base = [
+            ("SITES", "a,b"),
+            ("SITE_HOSTS_A", "a.com"),
+            ("SITE_TOKEN_A", TOKEN_A),
+            ("SITE_MAILBOXES_A", "uno,dos"),
+            ("SITE_HOSTS_B", "b.com"),
+            ("SITE_TOKEN_B", TOKEN_B),
+            ("SITE_MAILBOXES_B", "uno"),
+        ];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut v: Vec<(&str, &str)> = base.to_vec();
+            v.extend_from_slice(extra);
+            parse(&v)
+        };
+
+        let sites = with(&[("MAILBOX_A__DOS_READ_TOKEN", READ)]).unwrap();
+        let site = sites.by_host("a.com").unwrap();
+        let tokens: Vec<_> = site.read_tokens().map(|(m, t)| (m, t.expose())).collect();
+        assert_eq!(tokens, vec![("dos", READ)]);
+
+        for (extra, var) in [
+            // La de su sitio y la de otro, antes o después en la lista.
+            (
+                vec![("MAILBOX_A__UNO_READ_TOKEN", TOKEN_A)],
+                "MAILBOX_A__UNO_READ_TOKEN",
+            ),
+            (
+                vec![("MAILBOX_B__UNO_READ_TOKEN", TOKEN_A)],
+                "MAILBOX_B__UNO_READ_TOKEN",
+            ),
+            (vec![("MAILBOX_A__UNO_READ_TOKEN", TOKEN_B)], "SITE_TOKEN_B"),
+            // Otra de lectura, del mismo sitio o de otro.
+            (
+                vec![
+                    ("MAILBOX_A__UNO_READ_TOKEN", READ),
+                    ("MAILBOX_A__DOS_READ_TOKEN", READ),
+                ],
+                "MAILBOX_A__DOS_READ_TOKEN",
+            ),
+            (
+                vec![
+                    ("MAILBOX_A__UNO_READ_TOKEN", READ),
+                    ("MAILBOX_B__UNO_READ_TOKEN", READ),
+                ],
+                "MAILBOX_B__UNO_READ_TOKEN",
+            ),
+        ] {
+            let e = format!("{:#}", with(&extra).unwrap_err());
+            assert!(e.contains(var) && e.contains("repite"), "{e}");
+        }
     }
 
     #[test]

@@ -724,6 +724,136 @@ async fn leer_requiere_la_llave_del_sitio(pool: PgPool) {
     assert_eq!(res.status, StatusCode::NOT_FOUND);
 }
 
+const READ_TOKEN: &str = "llave-de-lectura-de-al-menos-32-caracteres";
+
+/// Una petición a `host` con la llave de lectura de `visor/cocinas`.
+async fn as_reader(
+    app: &Router,
+    method: Method,
+    host: &str,
+    uri: &str,
+    body: &'static str,
+) -> TestResponse {
+    let key = auth(READ_TOKEN);
+    send_body(
+        app,
+        method,
+        Some(host),
+        uri,
+        &[
+            (header::AUTHORIZATION, key.as_str()),
+            (header::CONTENT_TYPE, "application/json"),
+        ],
+        Body::from(body),
+    )
+    .await
+}
+
+#[sqlx::test]
+async fn la_llave_de_lectura_lee_y_marca(pool: PgPool) {
+    let s = setup(pool, &[("MAILBOX_VISOR__COCINAS_READ_TOKEN", READ_TOKEN)]).await;
+    let photo = jpeg(2 * KB);
+    let form = Form::new().text("texto", "con foto").photo(&photo);
+    assert_eq!(
+        post(&s.app, "cocinas/a", form).await.status,
+        StatusCode::CREATED
+    );
+
+    let uri = "/_api/buzon/cocinas/mensajes?no_leidos=1&limite=10";
+    let res = as_reader(&s.app, Method::GET, HOST, uri, "").await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.header(header::CACHE_CONTROL), Some("no-store"));
+    let id = ids_of(&res)[0].clone();
+    let photo_id = res.json()["mensajes"][0]["fotos"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let photo_uri = format!("/_api/buzon/cocinas/fotos/{photo_id}");
+    let res = as_reader(&s.app, Method::GET, HOST, &photo_uri, "").await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.body, photo);
+
+    let key = auth(READ_TOKEN);
+    let res = send_body(
+        &s.app,
+        Method::POST,
+        Some(HOST),
+        "/_api/buzon/cocinas/leidos",
+        &[
+            (header::AUTHORIZATION, key.as_str()),
+            (header::CONTENT_TYPE, "application/json"),
+        ],
+        Body::from(json!({ "ids": [id] }).to_string()),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.json()["marcados"], 1);
+    let res = as_reader(&s.app, Method::GET, HOST, uri, "").await;
+    assert!(ids_of(&res).is_empty());
+
+    // La del sitio sigue abriendo todo.
+    let res = api(&s.app, Method::DELETE, &format!("cocinas/mensajes/{id}")).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+}
+
+#[sqlx::test]
+async fn la_llave_de_lectura_no_abre_nada_mas(pool: PgPool) {
+    let s = setup(
+        pool.clone(),
+        &[("MAILBOX_VISOR__COCINAS_READ_TOKEN", READ_TOKEN)],
+    )
+    .await;
+    let id = post_ok(&s.app, "cocinas/a", "se queda").await;
+    let site_key = auth(TOKEN_VISOR);
+    let page = "/_api/archivos/cocinas/index.html";
+    let res = send_body(
+        &s.app,
+        Method::PUT,
+        Some(HOST),
+        page,
+        &[(header::AUTHORIZATION, &site_key)],
+        Body::from("original"),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::CREATED);
+
+    let message = format!("/_api/buzon/cocinas/mensajes/{id}");
+    for (method, uri) in [
+        // Publicar, borrar, listar archivos y ver el uso.
+        (Method::PUT, page),
+        (Method::PUT, "/_api/archivos/nueva.html"),
+        (Method::DELETE, page),
+        (Method::DELETE, "/_api/archivos/cocinas/"),
+        (Method::GET, "/_api/archivos"),
+        (Method::GET, "/_api/uso"),
+        // Borrar mensajes.
+        (Method::DELETE, message.as_str()),
+        (Method::DELETE, "/_api/buzon/cocinas/hilos/a"),
+        // Otro buzón del sitio, uno que no existe y rutas disfrazadas.
+        (Method::GET, "/_api/buzon/seguro/mensajes"),
+        (Method::POST, "/_api/buzon/seguro/leidos"),
+        (Method::GET, "/_api/buzon/nada/mensajes"),
+        (Method::GET, "/_api/buzon/s%65guro/mensajes"),
+        (Method::GET, "/_api/buzon/cocinas/../seguro/mensajes"),
+        (Method::GET, "/_api/no-existe"),
+    ] {
+        let res = as_reader(&s.app, method.clone(), HOST, uri, "otro").await;
+        assert_eq!(res.status, StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+    // En otro sitio no es una llave, aunque su buzón se llame igual.
+    let uri = "/_api/buzon/cocinas/mensajes";
+    let res = as_reader(&s.app, Method::GET, HOST_LANDING, uri, "").await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+
+    // Nada cambió.
+    assert_eq!(usage(&pool, "visor", "cocinas").await.1, 1);
+    let res = send(&s.app, Method::GET, Some(HOST), "/cocinas/", &[]).await;
+    assert_eq!(res.body, "original");
+    let res = send(&s.app, Method::GET, Some(HOST), "/nueva.html", &[]).await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+}
+
 #[sqlx::test]
 async fn paginacion_y_filtros(pool: PgPool) {
     let s = setup(pool.clone(), &[]).await;

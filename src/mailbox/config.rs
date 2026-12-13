@@ -3,7 +3,7 @@
 //! - `SITE_MAILBOXES_<SITIO>=cocinas,contacto` (opcional);
 //! - por buzón, con la clave `<SITIO>__<BUZON>`: `MAILBOX_<CLAVE>_QUOTA_MB`,
 //!   `…_MAX_MESSAGES`, `…_MESSAGES_PER_THREAD`, `…_TURNSTILE_SECRET`,
-//!   `…_NTFY_TOPIC` y `…_RETENTION_DAYS`;
+//!   `…_NTFY_TOPIC`, `…_RETENTION_DAYS` y `…_READ_TOKEN`;
 //! - globales: `MAILBOX_PER_IP_PER_MIN`, `MAILBOX_PER_THREAD_PER_MIN` y
 //!   `MAILBOX_MAX_CONCURRENT`.
 
@@ -39,6 +39,9 @@ pub struct Mailbox {
     pub messages_per_thread: u64,
     /// Si está, el buzón **exige** Turnstile.
     pub turnstile_secret: Option<Secret>,
+    /// Llave que solo lee este buzón y marca como leído (ver [`crate::auth`]).
+    /// Que no repita otra llave se revisa en [`crate::site`].
+    pub read_token: Option<Secret>,
     /// Tema de ntfy al que se avisa cada mensaje nuevo. Sin él, no se avisa.
     pub ntfy_topic: Option<String>,
     /// Un hilo sin mensajes nuevos en este plazo se borra con sus fotos.
@@ -79,6 +82,7 @@ impl MailboxLimits {
 pub fn parse_mailboxes(
     get: &impl Fn(&str) -> Option<String>,
     site_key: &str,
+    min_token_len: usize,
 ) -> anyhow::Result<Vec<Mailbox>> {
     let Some(raw) = get(&format!("SITE_MAILBOXES_{site_key}")) else {
         return Ok(Vec::new());
@@ -93,7 +97,7 @@ pub fn parse_mailboxes(
         if list.iter().any(|m| m.name == name) {
             bail!("buzón repetido en SITE_MAILBOXES_{site_key}: {name}");
         }
-        list.push(parse_mailbox(get, site_key, name)?);
+        list.push(parse_mailbox(get, site_key, name, min_token_len)?);
     }
     Ok(list)
 }
@@ -102,6 +106,7 @@ fn parse_mailbox(
     get: &impl Fn(&str) -> Option<String>,
     site_key: &str,
     name: String,
+    min_token_len: usize,
 ) -> anyhow::Result<Mailbox> {
     // Doble `_` entre sitio y buzón. Como el nombre del buzón no puede tener
     // `--`, su clave no tiene `__` y dos buzones nunca comparten variables.
@@ -122,6 +127,13 @@ fn parse_mailbox(
         Some(s) => Some(Secret::new(s.trim())),
         None => None,
     };
+    let read_token = match get(&format!("{prefix}_READ_TOKEN")) {
+        Some(t) if t.trim().len() < min_token_len => {
+            bail!("{prefix}_READ_TOKEN debe tener al menos {min_token_len} caracteres")
+        }
+        Some(t) => Some(Secret::new(t.trim())),
+        None => None,
+    };
     let ntfy_topic = match get(&format!("{prefix}_NTFY_TOPIC")) {
         Some(t) => Some(validate_topic(t.trim(), &format!("{prefix}_NTFY_TOPIC"))?),
         None => None,
@@ -135,6 +147,7 @@ fn parse_mailbox(
         max_messages: positive("MAX_MESSAGES", DEFAULT_MAX_MESSAGES)?,
         messages_per_thread: positive("MESSAGES_PER_THREAD", DEFAULT_MESSAGES_PER_THREAD)?,
         turnstile_secret,
+        read_token,
         ntfy_topic,
         retention: Duration::from_secs(days * SECS_PER_DAY),
         name,
@@ -179,13 +192,14 @@ mod tests {
     use super::*;
 
     const SECRET: &str = "0x4AAAAAAAsecreto-de-turnstile";
+    const READ_TOKEN: &str = "llave-de-lectura-de-al-menos-32-caracteres";
 
     fn parse(vars: &[(&str, &str)]) -> anyhow::Result<Vec<Mailbox>> {
         let vars: HashMap<String, String> = vars
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
-        parse_mailboxes(&|k: &str| vars.get(k).cloned(), "VISOR_EXAMPLE")
+        parse_mailboxes(&|k: &str| vars.get(k).cloned(), "VISOR_EXAMPLE", 32)
     }
 
     fn err(vars: &[(&str, &str)]) -> String {
@@ -213,6 +227,7 @@ mod tests {
                 " jonas-cocinas ",
             ),
             ("MAILBOX_VISOR_EXAMPLE__MIS_DUDAS_RETENTION_DAYS", "30"),
+            ("MAILBOX_VISOR_EXAMPLE__MIS_DUDAS_READ_TOKEN", READ_TOKEN),
         ])
         .unwrap();
         let cocinas = &list[0];
@@ -222,6 +237,7 @@ mod tests {
         assert_eq!(cocinas.messages_per_thread, 500);
         assert!(cocinas.turnstile_secret.is_none());
         assert!(cocinas.ntfy_topic.is_none());
+        assert!(cocinas.read_token.is_none());
         assert_eq!(cocinas.retention, Duration::from_secs(183 * 24 * 60 * 60));
         let dudas = &list[1];
         assert_eq!(dudas.name, "mis-dudas");
@@ -229,6 +245,7 @@ mod tests {
         assert_eq!(dudas.max_messages, 100);
         assert_eq!(dudas.messages_per_thread, 7);
         assert_eq!(dudas.turnstile_secret.as_ref().unwrap().expose(), SECRET);
+        assert_eq!(dudas.read_token.as_ref().unwrap().expose(), READ_TOKEN);
         assert_eq!(dudas.ntfy_topic.as_deref(), Some("jonas-cocinas"));
         assert_eq!(dudas.retention, Duration::from_secs(30 * 24 * 60 * 60));
     }
@@ -256,6 +273,12 @@ mod tests {
                 "mayor que 0",
             ),
             ("MAILBOX_VISOR_EXAMPLE__A_TURNSTILE_SECRET", "  ", "vacío"),
+            ("MAILBOX_VISOR_EXAMPLE__A_READ_TOKEN", "", "al menos 32"),
+            (
+                "MAILBOX_VISOR_EXAMPLE__A_READ_TOKEN",
+                "corta",
+                "al menos 32",
+            ),
             ("MAILBOX_VISOR_EXAMPLE__A_NTFY_TOPIC", "", "inválido"),
             (
                 "MAILBOX_VISOR_EXAMPLE__A_NTFY_TOPIC",
@@ -310,8 +333,11 @@ mod tests {
         let list = parse(&[
             ("SITE_MAILBOXES_VISOR_EXAMPLE", "a"),
             ("MAILBOX_VISOR_EXAMPLE__A_TURNSTILE_SECRET", SECRET),
+            ("MAILBOX_VISOR_EXAMPLE__A_READ_TOKEN", READ_TOKEN),
         ])
         .unwrap();
-        assert!(!format!("{list:?}").contains(SECRET));
+        let debug = format!("{list:?}");
+        assert!(!debug.contains(SECRET));
+        assert!(!debug.contains(READ_TOKEN));
     }
 }

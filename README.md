@@ -140,6 +140,7 @@ Errores, siempre como `{"error": "mensaje"}`:
 |---|---|
 | `400` | Ruta, prefijo o parámetro inválido; o el cliente cortó la subida |
 | `401` | Llave ausente o inválida (trae `WWW-Authenticate: Bearer`) |
+| `403` | Es una [llave de lectura](#llave-de-lectura) y eso no lo abre |
 | `408` | La subida pasó `UPLOAD_IDLE_TIMEOUT_SECS` sin mandar datos, o pasó de `UPLOAD_TOTAL_TIMEOUT_SECS` |
 | `413` | Archivo de más de `MAX_FILE_MB`; por `Content-Length` se rechaza sin leer el cuerpo |
 | `429` | Demasiadas subidas por minuto del sitio, o demasiadas llaves malas desde la misma IP (trae `Retry-After`) |
@@ -211,8 +212,8 @@ subir(llave, 'visor.example.com', 'cocinas/k3x9a2m7qp/a2/modelo.bin',
 ## Buzón
 
 Los visitantes de un sitio mandan mensajes con fotos sin iniciar sesión, y el
-dueño los lee con **la llave de su sitio** (los buzones no tienen llave
-propia). Cada sitio declara sus buzones en la config
+dueño los lee con **la llave de su sitio**. Un buzón puede tener además una
+[llave de lectura](#llave-de-lectura). Cada sitio declara sus buzones en la config
 (`SITE_MAILBOXES_<SITIO>`, ver [Configuración](#configuración)). Un buzón que
 no es del sitio del host responde 404.
 
@@ -285,6 +286,17 @@ Responde `201 {"id": "…"}`.
 </script>
 ```
 
+### Llave de lectura
+
+Opcional, con `MAILBOX_<SITIO>__<BUZON>_READ_TOKEN`. Es para leer el buzón
+desde un lugar donde no conviene guardar la llave del sitio, como el navegador
+de quien atiende a los clientes. Solo sirve en su buzón y solo para **listar
+mensajes, bajar fotos y marcar como leídos**. Todo lo demás de `/_api/`
+(publicar, borrar, listar archivos, otro buzón) responde `403`.
+
+Quien la tenga puede leer todo el buzón: si se filtra, se cambia sin tocar la
+llave del sitio. En el log, `key` dice qué llave se usó (`sitio` o `lectura`).
+
 ### Leer (con la llave del sitio)
 
 | Método y ruta | Qué hace |
@@ -325,6 +337,7 @@ Responde `201 {"id": "…"}`.
   del dueño tiene que mostrarlos **como texto** (`textContent`, no
   `innerHTML`), nunca como HTML.
 - Las fotos solo se bajan con la llave; no hay URL pública.
+- Las tres primeras rutas también aceptan la llave de lectura del buzón.
 
 ```ruby
 require "net/http"
@@ -423,6 +436,7 @@ para otro plazo) se borra solo, con sus fotos.
 | `MAILBOX_<SITIO>__<BUZON>_MAX_MESSAGES` | no | `20000` | Mensajes en todo el buzón |
 | `MAILBOX_<SITIO>__<BUZON>_MESSAGES_PER_THREAD` | no | `500` | Mensajes por hilo |
 | `MAILBOX_<SITIO>__<BUZON>_TURNSTILE_SECRET` | no | | Secreto de Turnstile. Si está, el buzón **exige** Turnstile |
+| `MAILBOX_<SITIO>__<BUZON>_READ_TOKEN` | no | | [Llave de lectura](#llave-de-lectura) del buzón (Secret): mínimo 32 caracteres y distinta a todas las demás llaves |
 | `MAILBOX_<SITIO>__<BUZON>_NTFY_TOPIC` | no | | Tema de ntfy al que se avisa cada mensaje (letras, números, `_` y `-`, hasta 64). Sin él, el buzón no avisa |
 | `MAILBOX_<SITIO>__<BUZON>_RETENTION_DAYS` | no | `183` | Días sin mensajes tras los que se borra un hilo |
 | `NTFY_URL` | si algún buzón tiene tema | | Base de ntfy, `http://` o `https://`, sin usuario ni contraseña |

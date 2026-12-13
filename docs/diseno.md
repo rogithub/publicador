@@ -297,6 +297,13 @@ directo al cuerpo de la respuesta.
     se recorre la lista de sitios. Un host desconocido da 404 antes de mirar la
     llave. Todo `/_api/…` pide la llave, aunque la ruta no exista (`/_api/` a
     secas no entra en el `nest` y lo rechaza el lado público con 404).
+  - **Llave de lectura por buzón** (13 dic 2026, opcional,
+    `MAILBOX_<SITIO>__<BUZON>_READ_TOKEN`): para leer desde un navegador sin
+    darle la llave que publica y borra. `auth.rs` compara con todas las llaves
+    del sitio sin cortar, y `Access::allows` es una **lista de lo permitido**
+    (listar, fotos, `leidos`, solo en su buzón): una ruta nueva queda cerrada
+    para ella. Fuera de ahí es 403, también en rutas que no existen. Al arrancar
+    se rechaza si repite cualquier otra llave, porque entonces podría publicar.
   - **Llaves malas por IP** (`CF-Connecting-IP`, o la del socket):
     `AUTH_FAILURES_PER_MIN` (30) y luego 429 con `Retry-After`. Se revisa
     **antes** de comparar, así que una IP bloqueada no gasta sha256 ni llena el
@@ -512,7 +519,8 @@ Cada etapa: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` y
    de cocinas) que sus nombres caben.
 3. **Llave del buzón:** la ficha dice que el buzón "tiene su llave", pero
    `PROMPT.md` dice que el dueño del sitio lee con la llave del sitio. Propongo
-   **la llave del sitio** para sus buzones, sin llaves aparte.
+   **la llave del sitio** para sus buzones, sin llaves aparte. *Cambiado el 13
+   dic 2026:* un buzón puede tener además una llave de lectura (sección 8).
 4. **Fotos del buzón y cuota:** si cuentan contra la cuota del sitio, cualquier
    visitante podría llenarla y bloquear las publicaciones del dueño. Propongo un
    **tope propio por buzón** (MB y mensajes por hilo).
